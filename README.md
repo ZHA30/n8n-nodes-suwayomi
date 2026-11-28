@@ -34,6 +34,8 @@ One Suwayomi action node provides 33 operations across nine resources, following
 - **Source workflow**: Connect Browse → Browse Source to Manga → Refresh and then Manga → Get Chapters when chapter data needs to be fetched from the source before use.
 - **Archive workflow**: Run Chapter → Download, check Chapter → Get with Include Download Status until downloadStatus.isDownloaded is true, then use Chapter → Export CBZ.
 - **Development**: Run `npm ci`, `npm test`, and `npm run lint`, then load `dist` through N8N_CUSTOM_EXTENSIONS and reload the existing development instance without creating a tarball.
+- **Installation**: In self-hosted n8n, open Settings → Community Nodes → Install and enter `@zha303050/n8n-nodes-suwayomi`.
+- **Releases**: Matching `vX.Y.Z` Git tags trigger GitHub Actions to test, build, verify the installed tarball, and publish that artifact to npm with provenance through Trusted Publishing.
 - **Verification**: Tests exercise all operations against a focused GraphQL simulator, n8n form normalization, authentication, pagination, writes, item linking, and archive failures, while live sources, concurrent users, permissions, and Agent-tool use require further validation.
 - **Scope**: Extension management, backups, tracking, SyncYomi, migration, chapter image output, and Trigger nodes are deferred, and this early development layout intentionally has no compatibility aliases for replaced actions or parameters.
 

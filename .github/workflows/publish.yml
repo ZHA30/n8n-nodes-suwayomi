@@ -1,0 +1,64 @@
+name: Publish
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+          cache: npm
+      - name: Verify release version
+        run: |
+          node --input-type=module - <<'JS'
+          import assert from 'node:assert/strict';
+          import fs from 'node:fs';
+          const pkg = JSON.parse(fs.readFileSync('package.json'));
+          assert.equal(process.env.GITHUB_REF_NAME, `v${pkg.version}`);
+          JS
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - name: Pack release
+        run: |
+          mkdir -p "$RUNNER_TEMP/suwayomi-release"
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/suwayomi-release" --json > "$RUNNER_TEMP/suwayomi-pack.json"
+          node --input-type=module - <<'JS'
+          import fs from 'node:fs';
+          const [pack] = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/suwayomi-pack.json`));
+          fs.appendFileSync(process.env.GITHUB_ENV, `RELEASE_TARBALL=${process.env.RUNNER_TEMP}/suwayomi-release/${pack.filename}\n`);
+          JS
+      - name: Verify installed tarball
+        run: |
+          npm install --prefix "$RUNNER_TEMP/suwayomi-install" --ignore-scripts --no-audit --no-fund n8n-workflow@2.49.0 "$RELEASE_TARBALL"
+          node --input-type=module - <<'JS'
+          import assert from 'node:assert/strict';
+          import { createRequire } from 'node:module';
+          import fs from 'node:fs';
+          import path from 'node:path';
+          const require = createRequire(`${process.env.RUNNER_TEMP}/suwayomi-install/package.json`);
+          const pkg = require('@zha303050/n8n-nodes-suwayomi/package.json');
+          const root = path.dirname(require.resolve('@zha303050/n8n-nodes-suwayomi/package.json'));
+          const { Suwayomi } = require(path.join(root, pkg.n8n.nodes[0]));
+          const { SuwayomiApi } = require(path.join(root, pkg.n8n.credentials[0]));
+          const properties = new Suwayomi().description.properties;
+          assert.equal(properties.find(p => p.name === 'resource').options.length, 9);
+          assert.equal(properties.filter(p => p.name === 'operation').flatMap(p => p.options).length, 33);
+          assert.equal(new SuwayomiApi().name, 'suwayomiApi');
+          assert.ok(fs.existsSync(path.join(root, 'dist/nodes/Suwayomi/suwayomi-official.svg')));
+          JS
+      - name: Publish with provenance
+        run: npm publish "$RELEASE_TARBALL" --access public --tag latest --provenance --registry=https://registry.npmjs.org/
