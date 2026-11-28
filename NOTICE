@@ -1,0 +1,8 @@
+This independently implemented integration communicates with Suwayomi-Server.
+
+The file dist/nodes/Suwayomi/suwayomi-official.svg is the official Suwayomi-WebUI favicon,
+from https://github.com/Suwayomi/Suwayomi-WebUI/blob/e3c7115/public/favicon.svg.
+Copyright (C) Contributors to the Suwayomi project.
+This asset is distributed under MPL-2.0; see LICENSE-SUWAYOMI.
+The SVG artwork is unchanged; an attribution comment has been added.
+The upstream implementation and generated GraphQL files are not bundled.

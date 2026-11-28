@@ -1,0 +1,64 @@
+{
+	"name": "@zha303050/n8n-nodes-suwayomi",
+	"version": "0.1.0",
+	"description": "Automate Suwayomi libraries, sources, chapters, and downloads in n8n",
+	"license": "MIT",
+	"keywords": [
+		"n8n-community-node-package",
+		"suwayomi",
+		"tachidesk",
+		"manga"
+	],
+	"files": [
+		"dist",
+		"LICENSE",
+		"NOTICE",
+		"LICENSE-SUWAYOMI"
+	],
+	"engines": {
+		"node": ">=24"
+	},
+	"scripts": {
+		"build": "n8n-node build",
+		"dev": "n8n-node dev",
+		"lint": "n8n-node lint",
+		"lint:fix": "n8n-node lint --fix",
+		"test": "npm run build && node --test tests/*.test.cjs"
+	},
+	"n8n": {
+		"n8nNodesApiVersion": 1,
+		"strict": true,
+		"credentials": [
+			"dist/credentials/SuwayomiApi.credentials.js"
+		],
+		"nodes": [
+			"dist/nodes/Suwayomi/Suwayomi.node.js"
+		]
+	},
+	"devDependencies": {
+		"@n8n/node-cli": "0.58.7",
+		"@types/node": "24.10.1",
+		"graphql": "16.12.0",
+		"n8n-workflow": "2.49.0",
+		"typescript": "5.9.3"
+	},
+	"peerDependencies": {
+		"n8n-workflow": "*"
+	},
+	"author": {
+		"name": "ZHA30",
+		"email": "zha303050@gmail.com"
+	},
+	"homepage": "https://github.com/ZHA30/n8n-nodes-suwayomi#readme",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/ZHA30/n8n-nodes-suwayomi.git"
+	},
+	"bugs": {
+		"url": "https://github.com/ZHA30/n8n-nodes-suwayomi/issues"
+	},
+	"publishConfig": {
+		"access": "public",
+		"registry": "https://registry.npmjs.org/"
+	}
+}
