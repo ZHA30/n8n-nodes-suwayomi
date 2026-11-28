@@ -1,5 +1,6 @@
 import {
 	Client,
+	bool,
 	object,
 	positiveId,
 	records,
@@ -7,10 +8,17 @@ import {
 	SuwayomiError,
 	type RecordData,
 } from './transport';
-
-export const sourceFields = 'id name displayName lang iconUrl supportsLatest isConfigurable';
-export const categoryFields =
-	'id name order default isDefaultCategory includeInUpdate includeInDownload';
+export { categoryFields, sourceFields } from './shared';
+export type Order = { by: string; byType: string };
+export type ListOptions = {
+	order?: Order[];
+	maxPages?: number;
+	accept?: (record: RecordData) => boolean;
+};
+export function order(by = 'ID', direction = 'ASC'): Order[] {
+	if (!['ASC', 'DESC'].includes(direction)) throw new SuwayomiError('Select a sort direction');
+	return [{ by, byType: direction }, ...(by === 'ID' ? [] : [{ by: 'ID', byType: direction }])];
+}
 export async function list(
 	client: Client,
 	root: string,
@@ -19,25 +27,26 @@ export async function list(
 	limit: number,
 	condition: RecordData = {},
 	filter: RecordData = {},
+	options: ListOptions = {},
 ): Promise<RecordData[]> {
 	const result: RecordData[] = [];
+	const maxPages = positiveId(options.maxPages ?? 1000);
 	let cursor: string | undefined;
 	let offset = 0;
 	let total = Infinity;
 	const seen = new Set<string>();
 	const cursors = new Set<string>();
-	while (result.length < limit && offset < total) {
-		const size = Math.min(100, limit - result.length);
-		// Sources can be filtered out after SQL pagination when an extension cannot load.
-		const variables = {
-			first: size,
-			...(root === 'sources' ? { offset } : { after: cursor }),
-			condition,
-			filter,
-		};
+	for (let page = 0; page < maxPages; page++) {
+		const size = options.accept ? 100 : Math.min(100, limit - result.length);
 		const { data } = await client.graphql(
-			`query SuwayomiList($first: Int!, $offset: Int, $after: Cursor, $condition: ${type}ConditionInput, $filter: ${type}FilterInput) { ${root}(first: $first, offset: $offset, after: $after, condition: $condition, filter: $filter) { nodes { ${selection} } totalCount pageInfo { hasNextPage endCursor } } }`,
-			variables,
+			`query SuwayomiList($first: Int!, $offset: Int, $after: Cursor, $condition: ${type}ConditionInput, $filter: ${type}FilterInput, $order: [${type}OrderInput!]) { ${root}(first: $first, offset: $offset, after: $after, condition: $condition, filter: $filter, order: $order) { nodes { ${selection} } ${root === 'sources' ? 'totalCount' : ''} pageInfo { hasNextPage endCursor } } }`,
+			{
+				first: size,
+				...(root === 'sources' ? { offset } : { after: cursor }),
+				condition,
+				filter,
+				order: options.order ?? order(),
+			},
 		);
 		const connection = object(data[root]);
 		const nodes = records(connection.nodes);
@@ -45,18 +54,19 @@ export async function list(
 		for (const record of nodes) {
 			const id = String(record.id);
 			if (!seen.has(id)) {
-				result.push(record);
 				seen.add(id);
+				if (!options.accept || options.accept(record)) result.push(record);
 			}
 		}
-		if (result.length >= limit) break;
+		if (result.length >= limit) return result.slice(0, limit);
 		if (root === 'sources') {
 			if (typeof connection.totalCount !== 'number' || connection.totalCount < 0)
 				throw new SuwayomiError('Suwayomi returned an invalid source count');
 			total = Math.min(total, connection.totalCount);
 			offset += size;
+			if (offset >= total) return result;
 		} else {
-			if (info.hasNextPage === false) break;
+			if (info.hasNextPage === false) return result;
 			if (
 				info.hasNextPage !== true ||
 				!nodes.length ||
@@ -68,7 +78,9 @@ export async function list(
 			cursors.add(cursor);
 		}
 	}
-	return result.slice(0, limit);
+	throw new SuwayomiError(
+		'Database query reached Maximum Pages; increase the page budget or narrow the filters',
+	);
 }
 const filterLeaves = (depth: number): string =>
 	`__typename ... on HeaderFilter { name } ... on SeparatorFilter { name } ... on TextFilter { name textDefault: default } ... on CheckBoxFilter { name checkBoxDefault: default } ... on TriStateFilter { name triStateDefault: default } ... on SelectFilter { name values selectDefault: default } ... on SortFilter { name values sortDefault: default { index ascending } } ... on GroupFilter { name ${depth ? `filters { ${filterLeaves(depth - 1)} }` : ''} }`;
@@ -77,7 +89,7 @@ export async function getFilters(client: Client, id: string): Promise<RecordData
 		`query SuwayomiFilters($id: LongString!) { source(id: $id) { filters { ${filterLeaves(4)} } } }`,
 		{ id },
 	);
-	const walk = (value: unknown): RecordData[] =>
+	const walk = (value: unknown, parent: number[] = []): RecordData[] =>
 		records(value).map((f, position) => {
 			const {
 				__typename,
@@ -90,95 +102,119 @@ export async function getFilters(client: Client, id: string): Promise<RecordData
 			} = f;
 			if (__typename === 'GroupFilter' && !Array.isArray(f.filters))
 				throw new SuwayomiError('Source filters exceed the supported nesting depth (4 groups)');
+			const path = [...parent, position];
 			const defaultValue =
 				textDefault ?? checkBoxDefault ?? triStateDefault ?? selectDefault ?? sortDefault;
 			return {
 				...rest,
 				type: __typename,
-				position,
+				path,
 				...(defaultValue !== undefined ? { default: defaultValue } : {}),
-				...(f.filters ? { filters: walk(f.filters) } : {}),
+				...(f.filters ? { filters: walk(f.filters, path) } : {}),
 			};
 		});
 	return walk(object(data.source).filters);
 }
 export function validateChanges(value: unknown, definitions: RecordData[]): RecordData[] {
-	const changes = records(typeof value === 'string' ? JSON.parse(value) : value);
-	const used = new Set<number>();
+	const input = typeof value === 'string' ? JSON.parse(value) : value;
+	if (!Array.isArray(input))
+		throw new SuwayomiError('Filter Changes must be an array of path, type, and value objects');
+	const changes = records(input);
+	const used = new Set<string>();
 	return changes.map((change) => {
-		const position = change.position;
 		if (
-			typeof position !== 'number' ||
-			!Number.isInteger(position) ||
-			position < 0 ||
-			position >= definitions.length ||
-			used.has(position)
+			Object.keys(change).some((key) => !['path', 'type', 'value'].includes(key)) ||
+			!Array.isArray(change.path) ||
+			!change.path.length
 		)
 			throw new SuwayomiError(
-				'Filter positions must be unique valid zero-based indices; reload Source → Get Filters after an extension update',
+				'Each filter change needs path, type, and value; refresh the source filter form',
 			);
-		used.add(position);
-		const definition = definitions[position];
-		const keys: Record<string, string> = {
-			TextFilter: 'textState',
-			SelectFilter: 'selectState',
-			CheckBoxFilter: 'checkBoxState',
-			TriStateFilter: 'triState',
-			SortFilter: 'sortState',
-			GroupFilter: 'groupChange',
+		const path = change.path;
+		const key = JSON.stringify(path);
+		if (used.has(key)) throw new SuwayomiError('Filter changes must use unique complete paths');
+		used.add(key);
+		let siblings = definitions;
+		let definition: RecordData | undefined;
+		path.forEach((position, index) => {
+			if (
+				typeof position !== 'number' ||
+				!Number.isInteger(position) ||
+				position < 0 ||
+				position >= siblings.length
+			)
+				throw new SuwayomiError(
+					'Invalid filter path; refresh the source filter form after an extension update',
+				);
+			definition = siblings[position];
+			if (index < path.length - 1) {
+				if (definition.type !== 'GroupFilter')
+					throw new SuwayomiError('Filter path crosses a non-group filter');
+				siblings = records(definition.filters);
+			}
+		});
+		const types: Record<string, [string, string]> = {
+			TextFilter: ['text', 'textState'],
+			CheckBoxFilter: ['checkbox', 'checkBoxState'],
+			SelectFilter: ['select', 'selectState'],
+			TriStateFilter: ['triState', 'triState'],
+			SortFilter: ['sort', 'sortState'],
 		};
-		const key = keys[String(definition.type)];
-		if (
-			!key ||
-			Object.keys(change).some((k) => k !== 'position' && k !== key) ||
-			change[key] == null
-		)
+		const mapping = definition && types[String(definition.type)];
+		if (!mapping || mapping[0] !== change.type || change.value == null)
 			throw new SuwayomiError(
-				`Invalid change for source filter ${position} (${String(definition.type)})`,
+				'Filter type does not match its path; refresh the source filter form',
 			);
-		const state = change[key];
+		const state = change.value;
 		if (
-			(key === 'textState' && typeof state !== 'string') ||
-			(key === 'checkBoxState' && typeof state !== 'boolean') ||
-			(key === 'triState' && !['IGNORE', 'INCLUDE', 'EXCLUDE'].includes(String(state)))
+			(change.type === 'text' && typeof state !== 'string') ||
+			(change.type === 'checkbox' && typeof state !== 'boolean') ||
+			(change.type === 'triState' && !['IGNORE', 'INCLUDE', 'EXCLUDE'].includes(String(state)))
 		)
-			throw new SuwayomiError(`Invalid value for source filter ${position}`);
-		if (key === 'selectState' || key === 'sortState') {
-			const sort = key === 'sortState' ? object(state) : undefined;
+			throw new SuwayomiError('Invalid source filter value');
+		if (change.type === 'select' || change.type === 'sort') {
+			const sort = change.type === 'sort' ? object(state) : undefined;
 			const index = sort ? sort.index : state;
 			if (
 				typeof index !== 'number' ||
 				!Number.isInteger(index) ||
 				index < 0 ||
-				index >= (definition.values as unknown[]).length ||
+				index >= (definition!.values as unknown[]).length ||
 				(sort &&
 					(typeof sort.ascending !== 'boolean' ||
 						Object.keys(sort).some((k) => !['index', 'ascending'].includes(k))))
 			)
-				throw new SuwayomiError(`Invalid selection for source filter ${position}`);
+				throw new SuwayomiError('Invalid source filter selection');
 		}
-		if (key === 'groupChange')
-			return { position, groupChange: validateChanges([state], records(definition.filters))[0] };
-		return change;
+		let compiled: RecordData = { position: path.at(-1), [mapping[1]]: state };
+		for (let i = path.length - 2; i >= 0; i--)
+			compiled = { position: path[i], groupChange: compiled };
+		return compiled;
 	});
 }
 export async function search(
 	client: Client,
 	id: unknown,
-	browseType: unknown,
+	browseType: string,
 	query: unknown,
 	options: RecordData,
 	limit: number,
+	definitions?: RecordData[],
 ): Promise<RecordData[]> {
 	const source = sourceId(id);
-	if (!['SEARCH', 'POPULAR', 'LATEST'].includes(String(browseType)))
+	const excludeLibrary =
+		options.excludeLibrary === undefined ? false : bool(options.excludeLibrary);
+	if (!['SEARCH', 'POPULAR', 'LATEST'].includes(browseType))
 		throw new SuwayomiError('Select a supported browse type');
 	const start = positiveId(options.startPage ?? 1);
 	const maxPages = positiveId(options.maxPages ?? 100);
 	if (maxPages > 10000) throw new SuwayomiError('Maximum Pages cannot exceed 10000');
 	let filters: RecordData[] | undefined;
 	if (browseType === 'SEARCH' && options.filterChanges !== undefined)
-		filters = validateChanges(options.filterChanges, await getFilters(client, source));
+		filters = validateChanges(
+			options.filterChanges,
+			definitions ?? (await getFilters(client, source)),
+		);
 	if (browseType === 'LATEST') {
 		const { data } = await client.graphql(
 			'query SuwayomiSource($id: LongString!) { source(id: $id) { supportsLatest } }',
@@ -190,27 +226,27 @@ export async function search(
 	const result: RecordData[] = [];
 	const seen = new Set<string>();
 	let emptyPages = 0;
-	for (let index = 0; index < maxPages; index++) {
+	for (let page = 0; page < maxPages; page++) {
 		const payload = await client.mutate(
 			'fetchSourceManga',
 			{
 				source,
 				type: browseType,
-				page: start + index,
+				page: start + page,
 				...(browseType === 'SEARCH'
 					? { query: String(query ?? ''), ...(filters ? { filters } : {}) }
 					: {}),
 			},
 			`hasNextPage mangas { ${client.mangaFields()} }`,
 		);
-		const nodes = records(payload.mangas);
 		let added = 0;
-		for (const record of nodes)
+		for (const record of records(payload.mangas)) {
 			if (!seen.has(String(record.id))) {
 				seen.add(String(record.id));
-				result.push(record);
 				added++;
+				if (!excludeLibrary || !object(record.user).inLibrary) result.push(record);
 			}
+		}
 		if (result.length >= limit) return result.slice(0, limit);
 		if (payload.hasNextPage === false) return result;
 		if (payload.hasNextPage !== true)
@@ -222,6 +258,6 @@ export async function search(
 			);
 	}
 	throw new SuwayomiError(
-		'Source search reached Maximum Pages before completion; raise the page budget or reduce the requested results',
+		'Source search reached Maximum Pages before completion; increase the page budget or reduce the requested results',
 	);
 }

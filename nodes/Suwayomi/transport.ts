@@ -1,4 +1,7 @@
-import type { IDataObject, IHttpRequestOptions } from 'n8n-workflow';
+import type { IHttpRequestOptions } from 'n8n-workflow';
+// Node's built-in stream keeps self-hosted archive exports out of execution memory.
+// eslint-disable-next-line @n8n/community-nodes/no-restricted-imports
+import { Readable } from 'node:stream';
 
 export type Request = (options: IHttpRequestOptions) => Promise<unknown>;
 export type Credentials = {
@@ -47,8 +50,6 @@ export class Client {
 	private accessToken = '';
 	private refreshToken = '';
 	private expiresAt = 0;
-	private ready = false;
-	private capabilities = new Map<string, Set<string>>();
 	constructor(
 		private readonly request: Request,
 		private readonly credentials: Credentials,
@@ -97,13 +98,14 @@ export class Client {
 		query: string,
 		variables: RecordData = {},
 		auth = true,
+		operationName?: string,
 	): Promise<{ data: RecordData; errors: RecordData[] }> {
 		let raw: unknown;
 		try {
 			raw = await this.request({
 				method: 'POST',
 				url: this.endpoint,
-				body: { query, variables },
+				body: { query, variables, ...(operationName ? { operationName } : {}) },
 				headers: this.headers(auth),
 				json: true,
 				timeout: 60000,
@@ -124,23 +126,34 @@ export class Client {
 					: status === 403
 						? 'Permission denied by Suwayomi or its reverse proxy'
 						: `Suwayomi request failed${status ? ` (HTTP ${status})` : ''}; check connectivity and server logs (a write may already have completed)`,
-				{ httpCode: status ? String(status) : undefined },
+				{
+					httpCode: status ? String(status) : undefined,
+					writeUnknown: auth && /\bmutation\b/.test(query) && status !== 401 && status !== 403,
+				},
 			);
 		}
-		const response = object(raw);
-		const errors =
-			response.errors === undefined
-				? []
-				: records(response.errors).map((error) => ({
-						message: this.clean(String(error.message ?? 'GraphQL operation failed')),
-						...(Array.isArray(error.path) ? { path: error.path } : {}),
-					}));
-		const data = response.data == null ? {} : object(response.data);
-		if (!response.data && !errors.length)
-			throw new SuwayomiError(
-				'Expected a GraphQL response; check the instance URL and deployment subpath',
-			);
-		return { data, errors };
+		try {
+			const response = object(raw);
+			const errors =
+				response.errors === undefined
+					? []
+					: records(response.errors).map((error) => ({
+							message: this.clean(String(error.message ?? 'GraphQL operation failed')),
+							...(Array.isArray(error.path) ? { path: error.path } : {}),
+						}));
+			const data = response.data == null ? {} : object(response.data);
+			if (!response.data && !errors.length)
+				throw new SuwayomiError(
+					'Expected a GraphQL response; check the instance URL and deployment subpath',
+				);
+			return { data, errors };
+		} catch (error) {
+			if (error instanceof SuwayomiError && auth && /\bmutation\b/.test(query))
+				error.details.writeUnknown = true;
+			// No node context exists here; execute() wraps service errors with itemIndex.
+			// eslint-disable-next-line @n8n/community-nodes/require-node-api-error
+			throw error;
+		}
 	}
 	private check(errors: RecordData[]): void {
 		if (errors.length) throw new SuwayomiError(String(errors[0].message), { errors });
@@ -187,41 +200,153 @@ export class Client {
 		query: string,
 		variables: RecordData = {},
 		allowPartial = false,
+		operationName?: string,
 	): Promise<{ data: RecordData; errors: RecordData[] }> {
 		await this.authenticate();
-		const response = await this.send(query, variables);
-		if (!allowPartial) this.check(response.errors);
+		const response = await this.send(query, variables, true, operationName);
+		if (!allowPartial && response.errors.length) {
+			throw new SuwayomiError(String(response.errors[0].message), {
+				errors: response.errors,
+				writeUnknown:
+					/\bmutation\b/.test(query) &&
+					(response.errors.some((error) => Array.isArray(error.path)) ||
+						Object.values(response.data).some((value) => value != null)),
+			});
+		}
 		return response;
 	}
-	async initialize(): Promise<void> {
-		if (this.ready) return;
-		// GraphQL Java's good-faith introspection guard permits only one __type per request.
-		for (const [type, name] of [
-			['manga', 'MangaType'],
-			['chapter', 'ChapterType'],
-			['download', 'DownloadType'],
-		]) {
-			const { data } = await this.graphql(
-				'query SuwayomiCapabilities($name: String!) { __type(name: $name) { fields { name } } }',
-				{ name },
-			);
-			this.capabilities.set(
-				type,
-				new Set(records(object(data.__type).fields).map((f) => String(f.name))),
-			);
-		}
-		this.ready = true;
+	mangaFields(extra = ''): string {
+		return `id sourceId url realUrl title thumbnailUrl initialized author artist description genre status lastFetchedAt chaptersLastFetchedAt user { inLibrary inLibraryAt } ${extra}`;
 	}
-	mangaFields(): string {
-		const user = 'inLibrary inLibraryAt';
-		return `id sourceId url realUrl title thumbnailUrl initialized author artist description genre status lastFetchedAt chaptersLastFetchedAt ${this.capabilities.get('manga')?.has('user') ? `user { ${user} }` : user}`;
-	}
-	chapterFields(): string {
-		const user = 'isRead isBookmarked lastPageRead lastReadAt isDownloaded';
-		return `id mangaId url realUrl name chapterNumber uploadDate fetchedAt scanlator sourceOrder pageCount ${this.capabilities.get('chapter')?.has('user') ? `user { ${user} }` : user}`;
+	chapterFields(extra = ''): string {
+		return `id mangaId url realUrl name chapterNumber uploadDate fetchedAt scanlator sourceOrder pageCount user { isRead isBookmarked lastPageRead lastReadAt isDownloaded } ${extra}`;
 	}
 	downloadFields(): string {
-		return `state progress tries position ${this.capabilities.get('download')?.has('errorMessage') ? 'errorMessage' : ''} chapter { id mangaId }`;
+		return `state progress tries position errorMessage chapter { ${this.chapterFields()} } manga { id title sourceId }`;
+	}
+	instanceUrl(path: string): string {
+		const base = new URL(this.endpoint.slice(0, -'api/graphql'.length));
+		if (!/^\/api\//.test(path) || /[\\?#]/.test(path))
+			throw new SuwayomiError('Suwayomi returned an invalid API path');
+		const url = new URL(path.slice(1), base);
+		if (url.origin !== base.origin || !url.pathname.startsWith(`${base.pathname}api/`))
+			throw new SuwayomiError('Suwayomi returned an API path outside the configured instance');
+		return url.toString();
+	}
+	async archive(
+		id: number,
+		maxBytes: number,
+		timeout: number,
+	): Promise<{
+		stream: Readable;
+		fileName: string;
+	}> {
+		await this.authenticate();
+		let raw: unknown;
+		try {
+			raw = await this.request({
+				method: 'GET',
+				url: this.instanceUrl(`/api/v1/chapter/${id}/download`),
+				qs: { markAsRead: false },
+				headers: this.headers(true),
+				encoding: 'stream',
+				returnFullResponse: true,
+				timeout,
+				disableFollowRedirect: true,
+			});
+		} catch (error) {
+			const failure = error as { statusCode?: number; response?: { status?: number } };
+			const status = failure.statusCode ?? failure.response?.status;
+			// execute() wraps this error; do not expose transport configuration or credentials.
+			// eslint-disable-next-line @n8n/community-nodes/require-node-api-error
+			throw new SuwayomiError(
+				`Chapter archive request failed${status ? ` (HTTP ${status})` : ''}; confirm the chapter download is complete and check account permissions`,
+			);
+		}
+		const response = object(raw);
+		const source = response.body;
+		if (!(source instanceof Readable))
+			throw new SuwayomiError('Suwayomi did not return an archive stream');
+		const headers = object(response.headers ?? {});
+		const status = Number(response.statusCode);
+		if (status !== 200 || Number(headers['content-length']) > maxBytes) {
+			source.destroy();
+			throw new SuwayomiError(
+				status !== 200
+					? 'Chapter archive request did not return HTTP 200'
+					: 'Chapter archive exceeds Maximum File Size',
+			);
+		}
+		const disposition = String(headers['content-disposition'] ?? '');
+		let fileName = /filename="([^"]+)"/i.exec(disposition)?.[1] ?? `chapter-${id}.cbz`;
+		const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition)?.[1];
+		if (encoded) {
+			try {
+				fileName = decodeURIComponent(encoded);
+			} catch {
+				/* Keep the fallback filename. */
+			}
+		}
+		fileName = Array.from(fileName, (character) =>
+			character.charCodeAt(0) < 32 ? '_' : character,
+		).join('');
+		fileName = fileName
+			.replace(/[\\/<>:"|?*]/g, '_')
+			.replace(/^\.+/, '')
+			.trim()
+			.slice(0, 180);
+		if (!fileName) fileName = `chapter-${id}.cbz`;
+		if (!fileName.toLowerCase().endsWith('.cbz')) fileName += '.cbz';
+		const stream = Readable.from(
+			(async function* () {
+				let bytes = 0;
+				let prefix = Buffer.alloc(0);
+				// A cancellable timer closes stalled streams; this target lacks sleepWithAbort.
+				// eslint-disable-next-line @n8n/community-nodes/no-restricted-globals
+				const timer = setTimeout(
+					() =>
+						source.destroy(
+							new SuwayomiError(
+								'Chapter archive transfer timed out; increase Request Timeout or check connectivity',
+							),
+						),
+					timeout,
+				);
+				try {
+					for await (const rawChunk of source) {
+						const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+						bytes += chunk.length;
+						if (bytes > maxBytes)
+							throw new SuwayomiError('Chapter archive exceeds Maximum File Size');
+						if (prefix.length < 4) {
+							prefix = Buffer.concat([prefix, chunk]);
+							if (prefix.length < 4) continue;
+							if (!prefix.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 3, 4])))
+								throw new SuwayomiError('Suwayomi did not return a CBZ/ZIP archive');
+							yield prefix;
+						} else yield chunk;
+					}
+					if (bytes < 4)
+						throw new SuwayomiError('Suwayomi returned an empty or invalid chapter archive');
+					const expected = Number(headers['content-length']);
+					if (Number.isFinite(expected) && expected >= 0 && bytes !== expected)
+						throw new SuwayomiError('Chapter archive transfer was incomplete; retry the export');
+				} catch (error) {
+					// Stream failures can contain authenticated request details; keep the public message safe.
+					throw error instanceof SuwayomiError
+						? error
+						: new SuwayomiError(
+								'Chapter archive transfer failed; check connectivity and retry the export',
+							);
+				} finally {
+					// eslint-disable-next-line @n8n/community-nodes/no-restricted-globals
+					clearTimeout(timer);
+					source.destroy();
+				}
+			})(),
+		);
+		stream.once('close', () => source.destroy());
+		return { stream, fileName };
 	}
 	async mutate(name: string, input: RecordData, selection: string): Promise<RecordData> {
 		const type = `${name[0].toUpperCase()}${name.slice(1)}Input`;
@@ -229,22 +354,69 @@ export class Client {
 			`mutation SuwayomiAction($input: ${type}!) { ${name}(input: $input) { ${selection} } }`,
 			{ input },
 		);
-		return object(data[name]);
+		try {
+			return object(data[name]);
+		} catch {
+			// The mutation returned, but its payload cannot confirm the result.
+			// eslint-disable-next-line @n8n/community-nodes/require-node-api-error
+			throw new SuwayomiError(
+				'Suwayomi did not return a valid mutation payload; check the server before retrying',
+				{ writeUnknown: true },
+			);
+		}
+	}
+	async requestApi(
+		method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+		path: string,
+		query: RecordData = {},
+		body?: IHttpRequestOptions['body'],
+	): Promise<unknown> {
+		const base = new URL(this.endpoint.slice(0, -'api/graphql'.length));
+		if (
+			!path.startsWith('/') ||
+			path.startsWith('//') ||
+			path.includes('\\') ||
+			path.includes('?') ||
+			path.includes('#')
+		)
+			throw new SuwayomiError(
+				'Enter an API path such as /api/v1/settings; use Query Parameters for query values',
+			);
+		const url = new URL(path.slice(1), base);
+		if (url.origin !== base.origin || !url.pathname.startsWith(base.pathname))
+			throw new SuwayomiError('The API path must stay within the configured Suwayomi instance');
+		await this.authenticate();
+		try {
+			return await this.request({
+				method,
+				url: url.toString(),
+				qs: query as IHttpRequestOptions['qs'],
+				...(body !== undefined ? { body } : {}),
+				headers: this.headers(true),
+				json: true,
+				timeout: 60000,
+				disableFollowRedirect: true,
+			});
+		} catch (error) {
+			const failure = error as {
+				statusCode?: number;
+				response?: { status?: number; statusCode?: number };
+			};
+			const status = failure.statusCode ?? failure.response?.status ?? failure.response?.statusCode;
+			// execute() supplies the node context; never expose the HTTP helper's request configuration.
+			// eslint-disable-next-line @n8n/community-nodes/require-node-api-error
+			throw new SuwayomiError(
+				`Suwayomi API call failed${status ? ` (HTTP ${status})` : ''}; check the endpoint and account permissions`,
+				{
+					httpCode: status ? String(status) : undefined,
+					writeUnknown: method !== 'GET' && status !== 401 && status !== 403,
+				},
+			);
+		}
 	}
 	async test(): Promise<void> {
 		await this.graphql('query SuwayomiCredentialTest { categories(first: 1) { nodes { id } } }');
 	}
-}
-export function normalizeManga(record: RecordData): IDataObject {
-	const { inLibrary, inLibraryAt, ...rest } = record;
-	return { ...rest, user: record.user ?? { inLibrary, inLibraryAt } } as IDataObject;
-}
-export function normalizeChapter(record: RecordData): IDataObject {
-	const { isRead, isBookmarked, lastPageRead, lastReadAt, isDownloaded, ...rest } = record;
-	return {
-		...rest,
-		user: record.user ?? { isRead, isBookmarked, lastPageRead, lastReadAt, isDownloaded },
-	} as IDataObject;
 }
 
 export function bool(value: unknown): boolean {
