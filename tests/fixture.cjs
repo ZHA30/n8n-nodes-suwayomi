@@ -129,7 +129,12 @@ type CategoryUpdateType { status:String! category:CategoryType! }
 type MangaUpdateType { status:String! manga:MangaType! }
 type LibraryUpdateStatus { jobsInfo:UpdaterJobsInfoType! categoryUpdates:[CategoryUpdateType!]! mangaUpdates:[MangaUpdateType!]! }
 type LastUpdateTimestampPayload { timestamp:LongString! }
+type GlobalMetaType { value:String! }
+input MetaConditionInput { key:String }
+type GlobalMetaNodeList { nodes:[GlobalMetaType!]! }
 type Query {
+meta(key:String!):GlobalMetaType!
+metas(first:Int,condition:MetaConditionInput):GlobalMetaNodeList!
 manga(id:Int!):MangaType! chapter(id:Int!):ChapterType! source(id:LongString!):SourceType! downloadStatus:DownloadStatus! libraryUpdateStatus:LibraryUpdateStatus! lastUpdateTimestamp:LastUpdateTimestampPayload!
 ${queryFields}
 }
@@ -183,7 +188,14 @@ ${['Start', 'Stop', 'Clear'].map((t) => `input ${t}DownloaderInput { clientMutat
 ${['EnqueueChapterDownload', 'DequeueChapterDownload', 'DeleteDownloadedChapter'].map((t) => `input ${t}Input { id:Int! }\ninput ${t}sInput { ids:[Int!]! }`).join('\n')}
 type DeleteDownloadedChapterPayload { chapters:ChapterType! }
 type DeleteDownloadedChaptersPayload { chapters:[ChapterType!]! }
+input PartialBackupFlagsInput {
+includeCategories:Boolean includeChapters:Boolean includeClientData:Boolean includeHistory:Boolean
+includeManga:Boolean includeServerSettings:Boolean includeTracking:Boolean
+}
+input CreateBackupInput { clientMutationId:String flags:PartialBackupFlagsInput }
+type CreateBackupPayload { url:String! }
 type Mutation {
+createBackup(input:CreateBackupInput):CreateBackupPayload!
 login(input:LoginInput!):LoginPayload! refreshToken(input:RefreshTokenInput!):RefreshTokenPayload!
 fetchSourceManga(input:FetchSourceMangaInput!):FetchSourceMangaPayload
 updateManga(input:UpdateMangaInput!):UpdateMangaPayload
@@ -312,6 +324,7 @@ function fixture({
 	categoryList = [defaultCategory, category],
 	downloads = [],
 } = {}) {
+	categoryList = structuredClone(categoryList);
 	const calls = [];
 	const schema = makeSchema();
 	const storedMangas = new Map(mangas.map((m) => [m.id, structuredClone(m)]));
@@ -346,6 +359,7 @@ function fixture({
 		return { chapter: c };
 	};
 	const roots = {
+		metas: () => ({ nodes: [] }),
 		manga: ({ id }) => getManga(id),
 		chapter: ({ id }) => getChapter(id),
 		source: () => source,
@@ -399,6 +413,7 @@ function fixture({
 		},
 		updateCategoryOrder: () => ({ categories: categoryList }),
 		updateLibrary: () => ({ updateStatus: update }),
+		createBackup: () => ({ url: '/api/graphql/files/backup/token' }),
 		updateStop: () => ({ clientMutationId: null }),
 		reorderChapterDownload: ({ input }) => {
 			const i = queue.queue.findIndex((q) => q.chapter.id === input.chapterId);
@@ -449,6 +464,18 @@ function fixture({
 		storedChapters,
 		request: async (options) => {
 			calls.push(options);
+			if (
+				options.method === 'GET' &&
+				new URL(options.url).pathname.endsWith('/api/graphql/files/backup/token')
+			) {
+				return {
+					statusCode: 200,
+					headers: { 'content-disposition': 'attachment; filename="Suwayomi.tachibk"' },
+					body: require('node:stream').Readable.from([
+						require('node:zlib').gzipSync('backup fixture'),
+					]),
+				};
+			}
 			if (
 				options.method === 'GET' &&
 				/\/chapter\/\d+\/download$/.test(new URL(options.url).pathname)

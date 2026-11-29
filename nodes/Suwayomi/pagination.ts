@@ -10,7 +10,19 @@ import {
 } from './transport';
 export { categoryFields, sourceFields } from './shared';
 export type Order = { by: string; byType: string };
+export function listOffset(pagination: unknown, pageSize: number): number {
+	const page = object(pagination).page;
+	if (page === undefined) return 0;
+	const offset = (positiveId(page) - 1) * pageSize;
+	if (!Number.isSafeInteger(offset) || offset > 2147483647)
+		throw new SuwayomiError('Page and Page Size exceed the supported offset', {
+			parameterError: true,
+		});
+	return offset;
+}
+
 export type ListOptions = {
+	offset?: number;
 	order?: Order[];
 	maxPages?: number;
 	accept?: (record: RecordData) => boolean;
@@ -32,7 +44,8 @@ export async function list(
 	const result: RecordData[] = [];
 	const maxPages = positiveId(options.maxPages ?? 1000);
 	let cursor: string | undefined;
-	let offset = 0;
+	let remainingToSkip = options.accept ? (options.offset ?? 0) : 0;
+	let offset = options.accept ? 0 : (options.offset ?? 0);
 	let total = Infinity;
 	const seen = new Set<string>();
 	const cursors = new Set<string>();
@@ -42,7 +55,9 @@ export async function list(
 			`query SuwayomiList($first: Int!, $offset: Int, $after: Cursor, $condition: ${type}ConditionInput, $filter: ${type}FilterInput, $order: [${type}OrderInput!]) { ${root}(first: $first, offset: $offset, after: $after, condition: $condition, filter: $filter, order: $order) { nodes { ${selection} } ${root === 'sources' ? 'totalCount' : ''} pageInfo { hasNextPage endCursor } } }`,
 			{
 				first: size,
-				...(root === 'sources' ? { offset } : { after: cursor }),
+				...(root === 'sources' || (cursor === undefined && offset > 0)
+					? { offset }
+					: { after: cursor }),
 				condition,
 				filter,
 				order: options.order ?? order(),
@@ -55,7 +70,10 @@ export async function list(
 			const id = String(record.id);
 			if (!seen.has(id)) {
 				seen.add(id);
-				if (!options.accept || options.accept(record)) result.push(record);
+				if (!options.accept || options.accept(record)) {
+					if (remainingToSkip > 0) remainingToSkip--;
+					else result.push(record);
+				}
 			}
 		}
 		if (result.length >= limit) return result.slice(0, limit);
@@ -206,7 +224,8 @@ export async function search(
 		options.excludeLibrary === undefined ? false : bool(options.excludeLibrary);
 	if (!['SEARCH', 'POPULAR', 'LATEST'].includes(browseType))
 		throw new SuwayomiError('Select a supported browse type');
-	const start = positiveId(options.startPage ?? 1);
+	const sourcePage = options.sourcePage === undefined ? undefined : positiveId(options.sourcePage);
+	const start = sourcePage ?? positiveId(options.startPage ?? 1);
 	const maxPages = positiveId(options.maxPages ?? 100);
 	if (maxPages > 10000) throw new SuwayomiError('Maximum Pages cannot exceed 10000');
 	let filters: RecordData[] | undefined;
@@ -248,7 +267,7 @@ export async function search(
 			}
 		}
 		if (result.length >= limit) return result.slice(0, limit);
-		if (payload.hasNextPage === false) return result;
+		if (sourcePage !== undefined || payload.hasNextPage === false) return result;
 		if (payload.hasNextPage !== true)
 			throw new SuwayomiError('Suwayomi returned an invalid source pagination flag');
 		emptyPages = added ? 0 : emptyPages + 1;

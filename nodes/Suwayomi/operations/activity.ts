@@ -1,5 +1,5 @@
 import { Client, bool, object, positiveId, type RecordData } from '../transport';
-import { list, order } from '../pagination';
+import { list, listOffset } from '../pagination';
 import { chapterOutput, present, stateFilter, timeWindow, type Parameter } from '../shared';
 export async function activityAction(
 	client: Client,
@@ -31,7 +31,11 @@ export async function activityAction(
 			{},
 			filter,
 			{
-				order: order(updates ? 'FETCHED_AT' : 'LAST_READ_AT', 'DESC'),
+				order: [updates ? 'FETCHED_AT' : 'LAST_READ_AT', 'SOURCE_ORDER', 'ID'].map((by) => ({
+					by,
+					byType: 'DESC',
+				})),
+				offset: listOffset(p('pagination', {}), limit),
 				maxPages: positiveId(options.maxPages ?? 1000),
 			},
 		)

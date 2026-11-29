@@ -1,54 +1,58 @@
 import type { INodeProperties } from 'n8n-workflow';
 const show = (resource: string, operation: string[], extra: Record<string, unknown[]> = {}) => ({
-	show: { resource: [resource], operation, ...extra },
+	show: { resource: [resource], action: operation, ...extra },
 });
 type Action = [name: string, value: string, action: string];
 export const operations: Record<string, Action[]> = {
 	library: [
-		['Get Manga', 'getManga', 'Get manga from the library'],
-		['Get Update Status', 'getUpdateStatus', 'Get the library update status'],
-		['Update Library', 'startUpdate', 'Update the library'],
+		['Load Category', 'loadCategory', 'Load a library category'],
+		['Load Update Status', 'loadUpdateStatus', 'Load library update status'],
+		['Update Library', 'updateLibrary', 'Update the library'],
+		['Update Category', 'updateCategory', 'Update a library category'],
 		['Stop Update', 'stopUpdate', 'Stop the library update'],
 	],
-	updates: [['Get Updates', 'getMany', 'Get chapter updates']],
-	history: [['Get History', 'getMany', 'Get reading history']],
+	updates: [['Load Updates', 'loadUpdates', 'Load recent chapter updates']],
+	history: [['Load History', 'loadHistory', 'Load reading history']],
 	browse: [
-		['Get Sources', 'getSources', 'Get available sources'],
-		['Get Source', 'getSource', 'Get a source'],
-		['Browse Source', 'browseSource', 'Browse manga in a source'],
+		['Load Sources', 'loadSources', 'Load available sources'],
+		['Load Popular', 'loadPopular', 'Load popular manga from a source'],
+		['Load Latest', 'loadLatest', 'Load latest manga from a source'],
+		['Search Source', 'searchSource', 'Search for manga in a source'],
 	],
 	manga: [
-		['Get', 'get', 'Get a manga'],
-		['Get Chapters', 'getChapters', 'Get chapters of a manga'],
-		['Refresh', 'refresh', 'Refresh a manga and chapters'],
+		['Load Details', 'loadDetails', 'Load manga details'],
+		['Load Chapters', 'loadChapters', 'Load chapters of a manga'],
+		['Refresh', 'refresh', 'Refresh a manga and its chapters'],
 		['Add to Library', 'addToLibrary', 'Add a manga to the library'],
 		['Remove from Library', 'removeFromLibrary', 'Remove a manga from the library'],
-		['Change Categories', 'changeCategories', 'Change manga categories'],
+		['Set Categories', 'setCategories', 'Set manga categories'],
 	],
-	chapter: [
-		['Get', 'get', 'Get a chapter'],
-		['Update', 'update', 'Update chapter reading state and bookmark'],
-		['Download', 'download', 'Download a chapter'],
-		['Cancel Download', 'cancelDownload', 'Cancel a chapter download'],
-		['Delete Download', 'deleteDownload', 'Delete a chapter download'],
+	chapters: [
+		['Mark Read', 'markRead', 'Mark chapters as read'],
+		['Mark Unread', 'markUnread', 'Mark chapters as unread'],
+		['Bookmark', 'bookmark', 'Bookmark chapters'],
+		['Remove Bookmark', 'removeBookmark', 'Remove chapter bookmarks'],
+		['Download', 'download', 'Add chapters to the download queue'],
+		['Remove from Download Queue', 'removeFromQueue', 'Remove chapters from the download queue'],
+		['Delete Downloaded Files', 'deleteDownloadedFiles', 'Delete downloaded chapter files'],
 		['Export CBZ', 'exportCbz', 'Export a downloaded chapter as CBZ'],
 	],
-	category: [
-		['Get Categories', 'getMany', 'Get categories'],
-		['Create', 'create', 'Create a category'],
-		['Update', 'update', 'Update a category'],
-		['Delete', 'delete', 'Delete a category'],
-		['Move', 'move', 'Move a category'],
+	categories: [
+		['Load Categories', 'loadCategories', 'Load categories'],
+		['Create Category', 'createCategory', 'Create a category'],
+		['Edit Category', 'editCategory', 'Edit a category'],
+		['Delete Category', 'deleteCategory', 'Delete a category'],
+		['Reorder Categories', 'reorderCategories', 'Reorder categories'],
 	],
-	download: [
-		['Get Queue', 'getQueue', 'Get the download queue'],
-		['Start', 'start', 'Start downloads'],
-		['Stop', 'stop', 'Stop downloads'],
-		['Retry Failed', 'retryFailed', 'Retry failed downloads'],
-		['Clear Queue', 'clear', 'Clear the download queue'],
-		['Move', 'move', 'Move a download queue item'],
+	downloads: [
+		['Load Queue', 'loadQueue', 'Load the download queue'],
+		['Start Downloads', 'startDownloads', 'Start downloads'],
+		['Pause Downloads', 'pauseDownloads', 'Pause downloads'],
+		['Retry Failed Downloads', 'retryFailed', 'Retry failed downloads'],
+		['Clear Queue', 'clearQueue', 'Clear the download queue'],
+		['Reorder Queue', 'reorderQueue', 'Reorder a download queue item'],
 	],
-	api: [['Execute', 'request', 'Make a custom Suwayomi API call']],
+	backup: [['Create Backup', 'createBackup', 'Create and download a Suwayomi backup']],
 };
 const names: Record<string, string> = {
 	library: 'Library',
@@ -56,11 +60,21 @@ const names: Record<string, string> = {
 	history: 'History',
 	browse: 'Browse',
 	manga: 'Manga',
-	chapter: 'Chapter',
-	category: 'Categories',
-	download: 'Download Queue',
-	api: 'Custom API Call',
+	chapters: 'Chapters',
+	categories: 'Categories',
+	downloads: 'Downloads',
+	backup: 'Backup',
 };
+export const chapterActions = operations.chapters.map(([, operation]) => operation);
+export const listActions = [
+	'loadCategory',
+	'loadUpdates',
+	'loadHistory',
+	'loadSources',
+	'loadChapters',
+	'loadCategories',
+];
+const sourcePageActions = ['loadPopular', 'loadLatest', 'searchSource'];
 const options = (
 	displayName: string,
 	name: string,
@@ -157,40 +171,6 @@ const categorySelect = (
 	displayOptions: show(resource, ops, extra),
 	description: 'Choose categories from the list, or specify their IDs using an expression',
 });
-const maxPages = (defaultValue = 1000): INodeProperties => ({
-	...number('Maximum Pages', 'maxPages', 1, defaultValue),
-	description: 'Fail if this page budget is exhausted before the requested results are complete',
-});
-const listShow = {
-	show: {
-		resource: Object.keys(operations),
-		operation: ['getMany', 'getChapters', 'getManga', 'getSources', 'browseSource'],
-	},
-};
-const pageOptions = (resource: string) =>
-	collection('Options', 'options', [maxPages()], resource, ['getMany']);
-const includePolicy = (label: string, name: string) =>
-	options(label, name, [
-		['Use Server Rules', 'UNSET'],
-		['Include', 'INCLUDE'],
-		['Exclude', 'EXCLUDE'],
-	]);
-const categoryFields = (update: boolean): INodeProperties[] => [
-	...(update ? [text('Name', 'name')] : []),
-	boolean(
-		'Default for New Manga',
-		'default',
-		false,
-		'Whether this category is automatically selected when manga are added',
-	),
-	includePolicy('Include in Download', 'includeInDownload'),
-	includePolicy('Include in Update', 'includeInUpdate'),
-	...(!update ? [number('Position', 'position', 1, 1)] : []),
-];
-const downloadFilters = [
-	number('Manga ID', 'mangaId'),
-	text('Source ID', 'sourceId', 'Exact source ID as a string'),
-];
 function propertiesMangaLocator(): INodeProperties {
 	return {
 		displayName: 'Manga',
@@ -210,6 +190,16 @@ function propertiesMangaLocator(): INodeProperties {
 		description: 'Select the manga whose chapters you want to choose from',
 	};
 }
+export const backupFlags = [
+	['Categories', 'includeCategories'],
+	['Chapters', 'includeChapters'],
+	['Client Data', 'includeClientData'],
+	['History', 'includeHistory'],
+	['Library Entries', 'includeManga'],
+	['Server Settings', 'includeServerSettings'],
+	['Tracking', 'includeTracking'],
+] as const;
+
 export const properties: INodeProperties[] = [
 	{
 		displayName: 'Resource',
@@ -222,20 +212,35 @@ export const properties: INodeProperties[] = [
 	...Object.entries(operations).map(([resource, actions]): INodeProperties => {
 		const property: INodeProperties = {
 			displayName: 'Operation',
-			name: 'operation',
+			name: 'action',
 			type: 'options',
 			noDataExpression: true,
-			default: 'getMany',
+			default: 'loadCategory',
 			displayOptions: { show: { resource: [resource] } },
 			options: actions.map(([name, value, action]) => ({ name, value, action })),
 		};
-		if (resource === 'library') property.default = 'getManga';
-		if (resource === 'browse') property.default = 'getSources';
-		if (resource === 'download') property.default = 'getQueue';
-		if (resource === 'manga' || resource === 'chapter') property.default = 'get';
-		if (resource === 'api') property.default = 'request';
+		property.default = actions[0][1];
 		return property;
 	}),
+	{
+		...collection(
+			'Backup Contents',
+			'backupContents',
+			backupFlags.map(([label, key]) =>
+				boolean(
+					label,
+					key,
+					true,
+					key === 'includeServerSettings'
+						? 'Whether to include server settings, which requires permission to manage settings'
+						: `Whether to include ${label.toLowerCase()}`,
+				),
+			),
+			'backup',
+			['createBackup'],
+		),
+		description: 'Suwayomi uses its defaults for any contents you leave unset',
+	},
 	{
 		displayName: 'Source',
 		name: 'sourceId',
@@ -245,7 +250,7 @@ export const properties: INodeProperties[] = [
 		displayOptions: {
 			show: {
 				resource: ['browse'],
-				operation: ['getSource', 'browseSource'],
+				action: ['loadPopular', 'loadLatest', 'searchSource'],
 			},
 		},
 		modes: [
@@ -263,7 +268,14 @@ export const properties: INodeProperties[] = [
 		[
 			[
 				'manga',
-				['get', 'getChapters', 'refresh', 'changeCategories', 'addToLibrary', 'removeFromLibrary'],
+				[
+					'loadDetails',
+					'loadChapters',
+					'refresh',
+					'setCategories',
+					'addToLibrary',
+					'removeFromLibrary',
+				],
 			],
 		] as [string, string[]][]
 	).map(
@@ -301,89 +313,125 @@ export const properties: INodeProperties[] = [
 		}),
 	),
 	{
-		...propertiesMangaLocator(),
+		...options('Selection', 'chapterSelection', [
+			['One Chapter', 'single'],
+			['Chapter IDs', 'multiple'],
+		]),
 		displayOptions: show(
-			'chapter',
-			['get', 'update', 'download', 'cancelDownload', 'deleteDownload', 'exportCbz'],
-			{ '/chapterId.mode': ['list'] },
+			'chapters',
+			chapterActions.filter((action) => action !== 'exportCbz'),
 		),
 	},
-	...['chapter', 'download'].map(
-		(resource): INodeProperties => ({
+	...[
+		{ actions: ['exportCbz'], selection: {} as Record<string, unknown[]> },
+		{
+			actions: chapterActions.filter((action) => action !== 'exportCbz'),
+			selection: { chapterSelection: ['single', undefined] },
+		},
+	].flatMap(({ actions, selection }): INodeProperties[] => [
+		{
+			...propertiesMangaLocator(),
+			displayOptions: show('chapters', actions, {
+				'/chapterId.mode': ['list'],
+				...selection,
+			}),
+		},
+		{
 			displayName: 'Chapter',
 			name: 'chapterId',
 			type: 'resourceLocator',
-			default: { mode: resource === 'chapter' ? 'list' : 'id', value: '' },
+			default: { mode: 'list', value: '' },
 			required: true,
-			displayOptions: show(
-				resource,
-				resource === 'chapter'
-					? ['get', 'update', 'download', 'cancelDownload', 'deleteDownload', 'exportCbz']
-					: ['move'],
-			),
+			displayOptions: show('chapters', actions, selection),
 			modes: [
-				...(resource === 'chapter'
-					? [
-							{
-								displayName: 'From Manga',
-								name: 'list',
-								type: 'list' as const,
-								typeOptions: { searchListMethod: 'searchChapters', searchable: true },
-							},
-						]
-					: []),
+				{
+					displayName: 'From Manga',
+					name: 'list',
+					type: 'list',
+					typeOptions: { searchListMethod: 'searchChapters', searchable: true },
+				},
 				{ displayName: 'By ID', name: 'id', type: 'string', placeholder: '11' },
 			],
 			typeOptions: { loadOptionsDependsOn: ['mangaId.value'] },
-			description: 'Choose a chapter of the selected manga, or enter its positive chapter ID',
-		}),
-	),
+		},
+	]),
+	{
+		displayName:
+			'Marking chapters as read resets their reading position. Automatic download deletion and tracking updates are handled in WebUI.',
+		name: 'markReadNotice',
+		type: 'notice',
+		default: '',
+		displayOptions: show('chapters', ['markRead']),
+	},
+	{
+		...text('Chapter IDs', 'chapterIds', 'Comma-separated chapter IDs to submit together'),
+		required: true,
+		displayOptions: show(
+			'chapters',
+			chapterActions.filter((action) => action !== 'exportCbz'),
+			{ chapterSelection: ['multiple'] },
+		),
+	},
 	{
 		...categoryOption(),
 		required: true,
-		displayOptions: show('category', ['update', 'delete', 'move']),
+		displayOptions: show('library', ['loadCategory', 'updateCategory']),
 	},
-	{ ...text('Name', 'name'), required: true, displayOptions: show('category', ['create']) },
 	{
-		...number('Position', 'position', 1, 1),
+		...categoryOption('Category', 'categoryId', 'getAssignableCategories'),
 		required: true,
-		displayOptions: show('category', ['move']),
-		description: 'One-based position among ordinary categories',
+		displayOptions: show('categories', ['editCategory', 'deleteCategory', 'reorderCategories']),
 	},
 	{
-		...number('Position', 'position', 0, 0),
+		...categoryOption('Target Category', 'targetCategoryId', 'getAssignableCategories'),
 		required: true,
-		displayOptions: show('download', ['move']),
-		description: 'Zero-based position in the shared server queue',
+		displayOptions: show('categories', ['reorderCategories']),
 	},
 	{
-		...options('Browse', 'browseType', [
-			['Popular', 'popular'],
-			['Latest', 'latest'],
-			['Search', 'search'],
-		]),
-		displayOptions: show('browse', ['browseSource']),
+		...text('Name', 'name'),
+		required: true,
+		displayOptions: show('categories', ['createCategory', 'editCategory']),
 	},
 	{
-		...options('Output', 'queueOutput', [
-			['Queue Items', 'items'],
-			['Summary', 'summary'],
+		...boolean(
+			'Default for New Manga',
+			'defaultCategory',
+			false,
+			'Whether this category is selected by default when adding manga',
+		),
+		displayOptions: show('categories', ['createCategory']),
+	},
+	{
+		...options('Default for New Manga', 'editDefaultCategory', [
+			['Keep Current Setting', 'keep'],
+			['Enable', 'enable'],
+			['Disable', 'disable'],
 		]),
-		displayOptions: show('download', ['getQueue']),
+		displayOptions: show('categories', ['editCategory']),
+	},
+	...(
+		[
+			['Chapter', 'queueChapterId'],
+			['Target Chapter', 'targetChapterId'],
+		] as const
+	).map(([label, key]) => ({
+		displayName: label,
+		name: key,
+		type: 'options' as const,
+		default: '',
+		typeOptions: { loadOptionsMethod: 'getQueuedChapters' },
 		description:
-			'Items returns one item per queue entry; Summary returns one snapshot even when the queue is empty',
-	},
+			key === 'targetChapterId'
+				? 'Move the selected chapter to this chapter’s current position in the queue'
+				: 'Choose a queued chapter or enter its ID using an expression',
+		required: true,
+		displayOptions: show('downloads', ['reorderQueue']),
+	})),
 	{
 		...text('Query', 'query', 'Leave empty to search using only source filters'),
-		displayOptions: show('browse', ['browseSource'], { browseType: ['search'] }),
+		displayOptions: show('browse', ['searchSource']),
 	},
-	{
-		...options('Filter Input', 'filterMode', [
-			['From Source Form', 'form'],
-			['JSON', 'json'],
-		]),
-		displayOptions: show('browse', ['browseSource'], { browseType: ['search'] }),
-	},
+
 	{
 		displayName: 'Source Filters',
 		name: 'sourceFilters',
@@ -396,10 +444,7 @@ export const properties: INodeProperties[] = [
 			attemptToConvertTypes: false,
 			convertFieldsToString: false,
 		},
-		displayOptions: show('browse', ['browseSource'], {
-			browseType: ['search'],
-			filterMode: ['form'],
-		}),
+		displayOptions: show('browse', ['searchSource']),
 		typeOptions: {
 			loadOptionsDependsOn: ['sourceId.value'],
 			resourceMapper: {
@@ -417,64 +462,24 @@ export const properties: INodeProperties[] = [
 			'Fields and choices are loaded from the selected source; refresh after extension updates',
 	},
 	{
-		displayName: 'Filter Changes',
-		name: 'filterChanges',
-		type: 'json',
-		default: '[]',
-		displayOptions: show('browse', ['browseSource'], {
-			browseType: ['search'],
-			filterMode: ['json'],
-		}),
-		description:
-			'Array of {path, type, value}; paths use zero-based positions in the source filter tree',
-	},
-	{
 		...options('Category Assignment', 'categoryAssignment', [
 			['Use Default Categories', 'defaults'],
 			['Select Categories', 'select'],
-			['Keep Categories', 'keep'],
 		]),
 		displayOptions: show('manga', ['addToLibrary']),
 	},
-	categorySelect('manga', ['addToLibrary'], 'getAssignableCategories', {
-		categoryAssignment: ['select'],
-	}),
 	{
-		...options('Scope', 'updateScope', [
-			['Entire Library', 'entireLibrary'],
-			['Selected Categories', 'categories'],
-		]),
-		displayOptions: show('library', ['startUpdate']),
+		...categorySelect('manga', ['addToLibrary'], 'getAssignableCategories', {
+			categoryAssignment: ['select'],
+		}),
+		required: false,
 		description:
-			'Starting an update resets the shared updater; selected categories still follow manga eligibility rules',
-	},
-	categorySelect('library', ['startUpdate'], 'getCategories', { updateScope: ['categories'] }),
-	{
-		...options('Scope', 'refreshScope', [
-			['Metadata and Chapters', 'both'],
-			['Metadata', 'manga'],
-			['Chapters', 'chapters'],
-		]),
-		displayOptions: show('manga', ['refresh']),
-		description:
-			'Fetch from the source; stored data and source errors can be returned with partial status',
+			'The complete category selection, or leave empty to add the manga as uncategorized',
 	},
 	{
-		...categorySelect('manga', ['changeCategories'], 'getAssignableCategories'),
+		...categorySelect('manga', ['setCategories'], 'getAssignableCategories'),
 		required: false,
 		description: 'The complete category selection; leave empty to make the manga uncategorized',
-	},
-	{
-		displayName: 'Include',
-		name: 'include',
-		type: 'multiOptions',
-		default: [],
-		displayOptions: show('manga', ['get']),
-		options: [
-			{ name: 'Categories', value: 'categories' },
-			{ name: 'Reading Relations', value: 'reading' },
-			{ name: 'Statistics', value: 'statistics' },
-		],
 	},
 	collection(
 		'Options',
@@ -489,14 +494,14 @@ export const properties: INodeProperties[] = [
 				description: 'Timeout for the archive HTTP request',
 			},
 		],
-		'chapter',
+		'chapters',
 		['exportCbz'],
 	),
 	{
 		...text('Put Output File in Field', 'binaryProperty', 'Binary field for the exported CBZ file'),
 		default: 'data',
 		required: true,
-		displayOptions: show('chapter', ['exportCbz']),
+		displayOptions: show('chapters', ['exportCbz']),
 	},
 	{
 		displayName:
@@ -504,111 +509,95 @@ export const properties: INodeProperties[] = [
 		name: 'archiveNotice',
 		type: 'notice',
 		default: '',
-		displayOptions: show('chapter', ['exportCbz']),
+		displayOptions: show('chapters', ['exportCbz']),
 	},
-	collection(
-		'Update Fields',
-		'updateFields',
-		[
-			boolean('Bookmarked', 'isBookmarked', false, 'Whether the chapter is bookmarked'),
-			boolean(
-				'Read',
-				'isRead',
-				true,
-				'Whether the chapter is read; this alone does not record a reading timestamp or reset progress',
-			),
+	{
+		displayName: 'Pagination',
+		name: 'pagination',
+		type: 'collection',
+		placeholder: 'Add Option',
+		default: {},
+		displayOptions: { show: { action: listActions } },
+		options: [
 			{
-				...number('Last Page Read', 'lastPageRead', 0, 0),
+				...number('Page Size', 'limit', 1, 50),
 				description:
-					'Zero-based page index; even 0 records reading history and may trigger configured KOReader sync',
+					'Records per page. Defaults to 50 when Page is set. Leave both fields unset to retrieve all matching records.',
+			},
+			{
+				...number('Page', 'page', 1, 1),
+				description: 'Page number after filtering and sorting. The first page is 1.',
 			},
 		],
-		'chapter',
-		['update'],
+	},
+	collection(
+		'Pagination',
+		'pagination',
+		[
+			{
+				...number('Source Page', 'sourcePage', 1, 1),
+				description:
+					'Fetch this single page from the source. Leave unset to follow all source pages.',
+			},
+		],
+		'browse',
+		sourcePageActions,
 	),
-	{
-		...boolean(
-			'Return All',
-			'returnAll',
-			false,
-			'Whether to return all results or only up to a given limit',
-		),
-		displayOptions: listShow,
-	},
-	{
-		...number('Limit', 'limit', 1, 50),
-		displayOptions: { show: { ...listShow.show, returnAll: [false] } },
-		description: 'Max number of results to return',
-	},
-	{
-		...boolean('Return All', 'returnAll', false, 'Whether to return all queue items'),
-		displayOptions: show('download', ['getQueue'], { queueOutput: ['items'] }),
-	},
-	{
-		...number('Limit', 'limit', 1, 50),
-		displayOptions: show('download', ['getQueue'], { queueOutput: ['items'], returnAll: [false] }),
-	},
-	{
-		...options(
-			'Sort By',
-			'sortBy',
-			[
-				['Date Added', 'IN_LIBRARY_AT'],
-				['ID', 'ID'],
-				['Last Read', 'LAST_READ'],
-				['Latest Fetched Chapter', 'LATEST_FETCHED'],
-				['Latest Uploaded Chapter', 'LATEST_UPLOADED'],
-				['Alphabetically', 'TITLE'],
-				['Total Chapters', 'TOTAL_CHAPTERS'],
-				['Unread Chapters', 'UNREAD_COUNT'],
-			],
-			'TITLE',
-		),
-		displayOptions: show('library', ['getManga']),
-		description:
-			'Statistics and related-chapter sorts scan all matching manga before applying Limit',
-	},
-	{
-		...options(
-			'Sort By',
-			'sortBy',
-			[
-				['By Chapter Number', 'CHAPTER_NUMBER'],
-				['By Date Fetched', 'FETCHED_AT'],
-				['By Source', 'SOURCE_ORDER'],
-				['By Upload Date', 'UPLOAD_DATE'],
-			],
-			'SOURCE_ORDER',
-		),
-		displayOptions: show('manga', ['getChapters']),
-		description: 'Limit counts chapter entries, including separate scanlator versions',
-	},
-	{
-		...options('Sort Direction', 'sortDirection', [
-			['Ascending', 'ASC'],
-			['Descending', 'DESC'],
-		]),
-		default: 'DESC',
-		displayOptions: {
-			show: { resource: ['manga'], operation: ['getChapters'] },
-		},
-	},
-	{
-		...options('Sort Direction', 'sortDirection', [
-			['Ascending', 'ASC'],
-			['Descending', 'DESC'],
-		]),
-		displayOptions: show('library', ['getManga']),
-	},
-	{
-		...boolean(
-			'Include Download Status',
-			'includeDownloadStatus',
-			false,
-			'Whether to include the shared queue state alongside this account download status',
-		),
-		displayOptions: show('chapter', ['get']),
-	},
+
+	collection(
+		'Sort',
+		'sort',
+		[
+			options(
+				'Sort By',
+				'sortBy',
+				[
+					['Date Added', 'IN_LIBRARY_AT'],
+					['Last Read', 'LAST_READ'],
+					['Latest Fetched Chapter', 'LATEST_FETCHED'],
+					['Latest Uploaded Chapter', 'LATEST_UPLOADED'],
+					['Alphabetically', 'TITLE'],
+					['Total Chapters', 'TOTAL_CHAPTERS'],
+					['Unread Chapters', 'UNREAD_COUNT'],
+				],
+				'TITLE',
+			),
+			options('Sort Direction', 'sortDirection', [
+				['Ascending', 'ASC'],
+				['Descending', 'DESC'],
+			]),
+		],
+		'library',
+		['loadCategory'],
+	),
+	collection(
+		'Sort',
+		'sort',
+		[
+			options(
+				'Sort By',
+				'sortBy',
+				[
+					['By Chapter Number', 'CHAPTER_NUMBER'],
+					['By Date Fetched', 'FETCHED_AT'],
+					['By Source', 'SOURCE_ORDER'],
+					['By Upload Date', 'UPLOAD_DATE'],
+				],
+				'SOURCE_ORDER',
+			),
+			options(
+				'Sort Direction',
+				'sortDirection',
+				[
+					['Ascending', 'ASC'],
+					['Descending', 'DESC'],
+				],
+				'DESC',
+			),
+		],
+		'manga',
+		['loadChapters'],
+	),
 	collection(
 		'Filters',
 		'filters',
@@ -622,13 +611,12 @@ export const properties: INodeProperties[] = [
 			]),
 		],
 		'browse',
-		['getSources'],
+		['loadSources'],
 	),
 	collection(
 		'Filters',
 		'filters',
 		[
-			categoryOption(),
 			triState('Has Bookmarked Chapters', 'hasBookmarked'),
 			triState('Has Downloaded Chapters', 'hasDownloaded'),
 			triState('Has Duplicate Chapters', 'hasDuplicateChapters'),
@@ -647,7 +635,7 @@ export const properties: INodeProperties[] = [
 			text('Title Contains', 'title'),
 		],
 		'library',
-		['getManga'],
+		['loadCategory'],
 	),
 	collection(
 		'Filters',
@@ -688,7 +676,7 @@ export const properties: INodeProperties[] = [
 			]),
 		],
 		'manga',
-		['getChapters'],
+		['loadChapters'],
 	),
 	...['updates', 'history'].map((resource) =>
 		collection(
@@ -726,30 +714,9 @@ export const properties: INodeProperties[] = [
 				},
 			],
 			resource,
-			['getMany'],
+			[resource === 'updates' ? 'loadUpdates' : 'loadHistory'],
 		),
 	),
-	collection(
-		'Filters',
-		'filters',
-		[
-			...downloadFilters,
-			options('State', 'state', [
-				['Queued', 'QUEUED'],
-				['Downloading', 'DOWNLOADING'],
-				['Finished', 'FINISHED'],
-				['Error', 'ERROR'],
-			]),
-		],
-		'download',
-		['getQueue'],
-		{ queueOutput: ['items'] },
-	),
-	collection('Filters', 'filters', downloadFilters, 'download', ['retryFailed']),
-	...['category', 'history', 'updates'].map(pageOptions),
-	collection('Options', 'options', [maxPages()], 'library', ['getManga']),
-	collection('Options', 'options', [maxPages()], 'browse', ['getSources']),
-	collection('Options', 'options', [maxPages()], 'manga', ['getChapters']),
 	collection(
 		'Options',
 		'options',
@@ -762,134 +729,17 @@ export const properties: INodeProperties[] = [
 					'Whether to exclude manga already in this account library',
 				),
 			},
-			maxPages(100),
-			number('Start Page', 'startPage', 1, 1),
 		],
 		'browse',
-		['browseSource'],
+		['loadPopular', 'loadLatest', 'searchSource'],
 	),
-	collection(
-		'Options',
-		'options',
-		[
-			boolean(
-				'Clear Categories',
-				'clearCategories',
-				false,
-				'Whether to clear category assignments after removing library membership',
-			),
-		],
-		'manga',
-		['removeFromLibrary'],
-	),
-	collection(
-		'Options',
-		'options',
-		[
-			options('If Update Is Running', 'ifRunning', [
-				['Error', 'error'],
-				['Restart', 'restart'],
-			]),
-		],
-		'library',
-		['startUpdate'],
-	),
-	collection(
-		'Options',
-		'options',
-		[
-			boolean(
-				'Include Bookmarked',
-				'includeBookmarked',
-				false,
-				'Whether to also remove downloaded copies of bookmarked chapters',
-			),
-		],
-		'chapter',
-		['deleteDownload'],
-	),
-	collection('Additional Fields', 'additionalFields', categoryFields(false), 'category', [
-		'create',
-	]),
-	collection('Update Fields', 'updateFields', categoryFields(true), 'category', ['update']),
-	{
-		...options('API Protocol', 'apiProtocol', [
-			['GraphQL', 'graphql'],
-			['REST', 'rest'],
-		]),
-		displayOptions: show('api', ['request']),
-	},
-	{
-		...text('Query or Mutation', 'graphqlQuery'),
-		typeOptions: { rows: 8 },
-		required: true,
-		displayOptions: show('api', ['request'], { apiProtocol: ['graphql'] }),
-		description: 'GraphQL document executed with the selected Suwayomi credentials',
-	},
-	{
-		displayName: 'Variables',
-		name: 'variables',
-		type: 'json',
-		default: '{}',
-		displayOptions: show('api', ['request'], { apiProtocol: ['graphql'] }),
-	},
-	collection(
-		'Options',
-		'options',
-		[
-			text(
-				'Operation Name',
-				'operationName',
-				'Required when the document contains multiple operations',
-			),
-		],
-		'api',
-		['request'],
-	),
-	{
-		...options('Method', 'httpMethod', [
-			['GET', 'GET'],
-			['POST', 'POST'],
-			['PUT', 'PUT'],
-			['PATCH', 'PATCH'],
-			['DELETE', 'DELETE'],
-		]),
-		displayOptions: show('api', ['request'], { apiProtocol: ['rest'] }),
-	},
-	{
-		...text(
-			'Path',
-			'path',
-			'Relative to the configured instance, including /api; deployment subpaths are preserved',
-		),
-		required: true,
-		placeholder: '/api/v1/settings',
-		displayOptions: show('api', ['request'], { apiProtocol: ['rest'] }),
-	},
-	{
-		displayName: 'Query Parameters',
-		name: 'queryParameters',
-		type: 'json',
-		default: '{}',
-		displayOptions: show('api', ['request'], { apiProtocol: ['rest'] }),
-	},
-	{
-		displayName: 'Body',
-		name: 'requestBody',
-		type: 'json',
-		default: '{}',
-		displayOptions: show('api', ['request'], {
-			apiProtocol: ['rest'],
-			httpMethod: ['POST', 'PUT', 'PATCH', 'DELETE'],
-		}),
-	},
 	{
 		displayName:
 			'This controls the shared server updater, including updates started by other users.',
 		name: 'updaterNotice',
 		type: 'notice',
 		default: '',
-		displayOptions: show('library', ['startUpdate', 'stopUpdate']),
+		displayOptions: show('library', ['updateLibrary', 'updateCategory', 'stopUpdate']),
 	},
 	{
 		displayName:
@@ -897,7 +747,12 @@ export const properties: INodeProperties[] = [
 		name: 'downloadNotice',
 		type: 'notice',
 		default: '',
-		displayOptions: show('download', ['start', 'stop', 'clear', 'move']),
+		displayOptions: show('downloads', [
+			'startDownloads',
+			'pauseDownloads',
+			'clearQueue',
+			'reorderQueue',
+		]),
 	},
 	{
 		displayName:
@@ -905,6 +760,6 @@ export const properties: INodeProperties[] = [
 		name: 'chapterNotice',
 		type: 'notice',
 		default: '',
-		displayOptions: show('manga', ['getChapters']),
+		displayOptions: show('manga', ['loadChapters']),
 	},
 ];

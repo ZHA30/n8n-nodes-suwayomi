@@ -1,4 +1,4 @@
-import { Client, object, positiveId, SuwayomiError, type RecordData } from './transport';
+import { Client, object, positiveId, records, SuwayomiError, type RecordData } from './transport';
 
 export type Parameter = (name: string, fallback?: unknown) => unknown;
 export const categoryFields =
@@ -30,10 +30,12 @@ export function present(value: unknown): boolean {
 export function escapeLike(value: unknown): string {
 	return String(value).replace(/[\\%_]/g, '\\$&');
 }
-export function selectedIds(value: unknown): number[] {
-	if (!Array.isArray(value) || !value.length)
-		throw new SuwayomiError('Select at least one category');
-	return [...new Set(value.map(positiveId))];
+export async function webUiBooleanSetting(client: Client, setting: string): Promise<boolean> {
+	const { data } = await client.graphql(
+		'query SuwayomiWebUiSetting($condition: MetaConditionInput!) { metas(first: 1, condition: $condition) { nodes { value } } }',
+		{ condition: { key: `webUI_${setting}` } },
+	);
+	return records(object(data.metas).nodes)[0]?.value === 'true';
 }
 export function iso(value: unknown, milliseconds = false): string | null {
 	if (value == null || value === '0' || value === 0) return null;

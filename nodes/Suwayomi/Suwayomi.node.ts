@@ -1,6 +1,5 @@
 import { filterFields } from './sourceFilters';
 import { getFilters } from './pagination';
-import { apiAction } from './operations/api';
 import {
 	NodeApiError,
 	NodeConnectionTypes,
@@ -16,14 +15,14 @@ import {
 	type INodeType,
 	type INodeTypeDescription,
 } from 'n8n-workflow';
-import { properties, operations } from './properties';
+import { backupFlags, listActions, properties, operations } from './properties';
 import { sourceFields, escapeLike, getChapter } from './shared';
 import { categories, categoryAction } from './operations/category';
 import { chapterAction, exportCbz } from './operations/chapter';
-import { downloadAction } from './operations/download';
+import { downloadAction, queue } from './operations/download';
 import { libraryAction } from './operations/library';
 import { mangaAction } from './operations/manga';
-import { sourceAction, browseSource } from './operations/source';
+import { loadSources, browseSource } from './operations/source';
 import { activityAction } from './operations/activity';
 import {
 	Client,
@@ -57,8 +56,9 @@ export class Suwayomi implements INodeType {
 		icon: { light: 'file:suwayomi-official.svg', dark: 'file:suwayomi-official.svg' },
 		group: ['input', 'output'],
 		version: 1,
-		subtitle: '={{$parameter["operation"] + ": " + $parameter["resource"]}}',
-		description: 'Manage Suwayomi libraries, updates, history, sources, chapters, and downloads',
+		subtitle: '={{$parameter["action"] + ": " + $parameter["resource"]}}',
+		description:
+			'Manage Suwayomi libraries, updates, history, sources, chapters, downloads, and backups',
 		defaults: { name: 'Suwayomi' },
 		inputs: [NodeConnectionTypes.Main],
 		outputs: [NodeConnectionTypes.Main],
@@ -110,6 +110,20 @@ export class Suwayomi implements INodeType {
 			},
 		},
 		loadOptions: {
+			async getQueuedChapters(this: ILoadOptionsFunctions) {
+				const client = createClient(this, await this.getCredentials('suwayomiApi'));
+				const status = await queue(client);
+				return records(status.queue).map((item) => {
+					const chapter = object(item.chapter);
+					const manga = object(item.manga);
+					const id = positiveId(chapter.id);
+					return {
+						name: `${String(manga.title)} — ${String(chapter.name)}`,
+						value: id,
+						description: `Chapter ID: ${id}`,
+					};
+				});
+			},
 			async getAssignableCategories(this: ILoadOptionsFunctions) {
 				const client = createClient(this, await this.getCredentials('suwayomiApi'));
 				return (await categories(client))
@@ -226,7 +240,7 @@ export class Suwayomi implements INodeType {
 		for (let itemIndex = 0; itemIndex < this.getInputData().length; itemIndex++) {
 			try {
 				const resource = String(this.getNodeParameter('resource', itemIndex));
-				const operation = String(this.getNodeParameter('operation', itemIndex));
+				const operation = String(this.getNodeParameter('action', itemIndex));
 				const param = (name: string, fallback?: unknown) =>
 					this.getNodeParameter(name, itemIndex, fallback as never);
 				const emit = (value: unknown) =>
@@ -235,18 +249,11 @@ export class Suwayomi implements INodeType {
 					throw new NodeOperationError(this.getNode(), 'Unsupported resource or operation', {
 						itemIndex,
 					});
-				const listOperation =
-					['getMany', 'getChapters', 'getManga', 'getSources', 'browseSource'].includes(
-						operation,
-					) ||
-					(resource === 'download' &&
-						operation === 'getQueue' &&
-						param('queueOutput', 'items') === 'items');
-				const limit = listOperation
-					? bool(param('returnAll', false))
+				const pagination = listActions.includes(operation) ? object(param('pagination', {})) : {};
+				const limit =
+					pagination.limit === undefined && pagination.page === undefined
 						? Infinity
-						: positiveId(param('limit', 50))
-					: 1;
+						: positiveId(pagination.limit ?? 50);
 				client ??= createClient(this, await this.getCredentials('suwayomiApi'));
 				const p = (name: string, fallback?: unknown): unknown => {
 					if (name === 'chapterId') {
@@ -282,7 +289,11 @@ export class Suwayomi implements INodeType {
 						: param(name, fallback);
 				};
 				let results;
-				const chapterSelection = resource === 'chapter' ? param('chapterId') : undefined;
+				const chapterSelection =
+					resource === 'chapters' &&
+					(operation === 'exportCbz' || param('chapterSelection', 'single') === 'single')
+						? param('chapterId', null)
+						: undefined;
 				if (
 					chapterSelection &&
 					typeof chapterSelection === 'object' &&
@@ -297,20 +308,40 @@ export class Suwayomi implements INodeType {
 							{ itemIndex },
 						);
 				}
-				if (resource === 'chapter' && operation === 'exportCbz') {
+				if (resource === 'chapters' && operation === 'exportCbz') {
 					const item = await exportCbz(client, p, this);
 					output.push({ ...item, pairedItem: { item: itemIndex } });
+					continue;
+				}
+				if (resource === 'backup') {
+					const contents = object(param('backupContents', {}));
+					const flags: Record<string, boolean> = {};
+					for (const [, key] of backupFlags) {
+						if (contents[key] !== undefined) flags[key] = bool(contents[key]);
+					}
+					const { stream, fileName } = await client.backup(flags);
+					try {
+						const binary = await this.helpers.prepareBinaryData(
+							stream,
+							fileName,
+							'application/gzip',
+						);
+						output.push({
+							json: { fileName },
+							binary: { data: binary },
+							pairedItem: { item: itemIndex },
+						});
+					} finally {
+						stream.destroy();
+					}
 					continue;
 				}
 				switch (resource) {
 					case 'browse':
 						results =
-							operation === 'browseSource'
-								? await browseSource(client, p, limit)
-								: await sourceAction(client, operation, p, limit);
-						break;
-					case 'api':
-						results = await apiAction(client, p);
+							operation === 'loadSources'
+								? await loadSources(client, p, limit)
+								: await browseSource(client, operation, p, limit);
 						break;
 					case 'library':
 						results = await libraryAction(client, operation, p, limit);
@@ -318,14 +349,14 @@ export class Suwayomi implements INodeType {
 					case 'manga':
 						results = await mangaAction(client, operation, p, limit);
 						break;
-					case 'chapter':
-						results = await chapterAction(client, operation, p, limit);
+					case 'chapters':
+						results = await chapterAction(client, operation, p);
 						break;
-					case 'category':
+					case 'categories':
 						results = await categoryAction(client, operation, p, limit);
 						break;
-					case 'download':
-						results = await downloadAction(client, operation, p, limit);
+					case 'downloads':
+						results = await downloadAction(client, operation, p);
 						break;
 					default:
 						results = await activityAction(client, resource, p, limit);
@@ -335,11 +366,7 @@ export class Suwayomi implements INodeType {
 				const failure =
 					error instanceof SuwayomiError
 						? error
-						: new SuwayomiError(
-								error instanceof SyntaxError
-									? 'Enter valid JSON for Filter Changes'
-									: 'Suwayomi operation failed; check the parameters and server logs',
-							);
+						: new SuwayomiError('Suwayomi operation failed; check the parameters and server logs');
 				const nodeError =
 					error instanceof NodeOperationError || error instanceof NodeApiError
 						? error

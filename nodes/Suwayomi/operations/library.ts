@@ -1,6 +1,5 @@
 import {
 	Client,
-	bool,
 	object,
 	positiveId,
 	records,
@@ -8,7 +7,7 @@ import {
 	SuwayomiError,
 	type RecordData,
 } from '../transport';
-import { list, order } from '../pagination';
+import { list, listOffset, order } from '../pagination';
 import {
 	afterWrite,
 	categoryFields,
@@ -20,12 +19,12 @@ import {
 	mangaStats,
 	present,
 	receipt,
-	selectedIds,
+	webUiBooleanSetting,
 	stateFilter,
 	write,
 	type Parameter,
 } from '../shared';
-import { categories, validateCategories } from './category';
+import { categories, categoryId, validateCategories } from './category';
 const updateFields =
 	'jobsInfo { isRunning totalJobs finishedJobs skippedCategoriesCount skippedMangasCount } categoryUpdates { status category { id name } } mangaUpdates { status manga { id title } }';
 export async function updateStatus(client: Client): Promise<RecordData> {
@@ -46,8 +45,9 @@ export async function libraryAction(
 	p: Parameter,
 	limit: number,
 ): Promise<RecordData[]> {
+	const sortOptions = object(p('sort', {}));
 	const options = object(p('options', {}));
-	if (operation === 'getManga') {
+	if (operation === 'loadCategory') {
 		const filters = object(p('filters', {}));
 		const filter: RecordData = { inLibrary: { equalTo: true } };
 		if (present(filters.title)) filter.title = { includesInsensitive: escapeLike(filters.title) };
@@ -68,15 +68,12 @@ export async function libraryAction(
 					'manga status',
 				),
 			};
-		if (present(filters.categoryId)) {
-			const id = positiveId(filters.categoryId);
-			const [category] = validateCategories(await categories(client), [id], true);
-			filter.categoryId = category.isDefaultCategory ? { isNull: true } : { equalTo: id };
-		}
+		const id = categoryId(p('categoryId'));
+		const [category] = validateCategories(await categories(client), [id], true);
+		filter.categoryId = category.isDefaultCategory ? { isNull: true } : { equalTo: id };
 		const sort = choice(
-			p('sortBy', 'TITLE'),
+			sortOptions.sortBy ?? 'TITLE',
 			[
-				'ID',
 				'TITLE',
 				'IN_LIBRARY_AT',
 				'UNREAD_COUNT',
@@ -87,8 +84,8 @@ export async function libraryAction(
 			],
 			'sort field',
 		);
-		const direction = choice(p('sortDirection', 'ASC'), ['ASC', 'DESC'], 'sort direction');
-		const localSort = !['ID', 'TITLE', 'IN_LIBRARY_AT'].includes(sort);
+		const direction = choice(sortOptions.sortDirection ?? 'ASC', ['ASC', 'DESC'], 'sort direction');
+		const localSort = !['TITLE', 'IN_LIBRARY_AT'].includes(sort);
 		const checks = [
 			'hasUnread',
 			'hasRead',
@@ -114,6 +111,7 @@ export async function libraryAction(
 				);
 			});
 		};
+		const offset = listOffset(p('pagination', {}), limit);
 		const result = await list(
 			client,
 			'mangas',
@@ -123,6 +121,7 @@ export async function libraryAction(
 			{},
 			filter,
 			{
+				offset: localSort ? 0 : offset,
 				order: order(localSort ? 'ID' : sort, localSort ? 'ASC' : direction),
 				maxPages: positiveId(options.maxPages ?? 1000),
 				...(checks.length ? { accept } : {}),
@@ -146,27 +145,19 @@ export async function libraryAction(
 				(a, b) => (key(a) - key(b) || Number(a.id) - Number(b.id)) * (direction === 'ASC' ? 1 : -1),
 			);
 		}
-		return result.slice(0, limit).map(mangaOutput);
+		return (localSort ? result.slice(offset, offset + limit) : result).map(mangaOutput);
 	}
-	if (operation === 'getUpdateStatus') return [await updateStatus(client)];
-	if (operation === 'startUpdate' || operation === 'stopUpdate') {
+	if (operation === 'loadUpdateStatus') return [await updateStatus(client)];
+	if (['updateLibrary', 'updateCategory', 'stopUpdate'].includes(operation)) {
 		const outcome = receipt();
-		if (operation === 'startUpdate') {
-			const scope = choice(
-				p('updateScope', 'entireLibrary'),
-				['entireLibrary', 'categories'],
-				'update scope',
-			);
-			const ids = scope === 'categories' ? selectedIds(p('categoryIds')) : undefined;
+		if (operation !== 'stopUpdate') {
+			const ids = operation === 'updateCategory' ? [categoryId(p('categoryId'))] : undefined;
 			if (ids) validateCategories(await categories(client), ids, true);
-			const policy = choice(
-				options.ifRunning ?? 'error',
-				['error', 'restart'],
-				'running update policy',
-			);
 			const current = await updateStatus(client);
-			if (object(current.jobsInfo).isRunning && policy === 'error')
-				throw new SuwayomiError('A shared library update is running; wait or select Restart');
+			if (object(current.jobsInfo).isRunning)
+				throw new SuwayomiError(
+					'A shared library update is running; stop it before starting another update',
+				);
 			const payload = await write(
 				client,
 				'updateLibrary',
@@ -178,7 +169,6 @@ export async function libraryAction(
 				{
 					...outcome,
 					status: 'accepted',
-					scope,
 					requestedCategoryIds: ids ?? [],
 					updateStatus: payload.updateStatus,
 				},
@@ -193,50 +183,61 @@ export async function libraryAction(
 	}
 	if (operation === 'addManga' || operation === 'removeManga') {
 		const id = positiveId(p('mangaId'));
-		const assignment =
-			operation === 'addManga'
-				? choice(
-						p('categoryAssignment', 'defaults'),
-						['defaults', 'select', 'keep'],
-						'category assignment',
-					)
-				: 'keep';
-		let ids: number[] = [];
-		if (assignment !== 'keep') {
-			const all = await categories(client);
-			ids =
-				assignment === 'select'
-					? selectedIds(p('categoryIds'))
-					: all.filter((c) => c.default && !c.isDefaultCategory).map((c) => positiveId(c.id));
-			validateCategories(all, ids);
-		}
-		const clear =
-			operation === 'removeManga' && options.clearCategories !== undefined
-				? bool(options.clearCategories)
-				: false;
-		const outcome = receipt([id]);
-		let manga = await getManga(client, id, `categories { nodes { ${categoryFields} } }`);
-		const currentIds = records(object(manga.categories).nodes).map((c) => c.id);
-		ids = ids.filter((categoryId) => !currentIds.includes(categoryId));
 		const inLibrary = operation === 'addManga';
+		const outcome = receipt([id]);
+		const mangaSelection = `manga { ${client.mangaFields()} categories { nodes { ${categoryFields} } } }`;
+		let manga = await getManga(client, id, `categories { nodes { ${categoryFields} } }`);
+		const currentIds = records(object(manga.categories).nodes)
+			.filter((category) => !category.isDefaultCategory)
+			.map((category) => positiveId(category.id));
+		const patch: RecordData = {};
+		if (inLibrary) {
+			const assignment = choice(
+				p('categoryAssignment', 'defaults'),
+				['defaults', 'select'],
+				'category assignment',
+			);
+			const all = await categories(client);
+			const selection = p('categoryIds', []);
+			if (assignment === 'select' && !Array.isArray(selection))
+				throw new SuwayomiError('Select categories or leave the selection empty');
+			const ids =
+				assignment === 'select' && Array.isArray(selection)
+					? [...new Set(selection.map(positiveId))]
+					: all
+							.filter((category) => category.default && !category.isDefaultCategory)
+							.map((category) => positiveId(category.id));
+			validateCategories(all, ids);
+			const add = ids.filter((categoryId) => !currentIds.includes(categoryId));
+			if (add.length) patch.addToCategories = add;
+			if (assignment === 'select') {
+				const remove = currentIds.filter((categoryId) => !ids.includes(categoryId));
+				if (remove.length) patch.removeFromCategories = remove;
+			}
+		} else if (
+			currentIds.length &&
+			(await webUiBooleanSetting(client, 'removeMangaFromCategories'))
+		) {
+			patch.clearCategories = true;
+		}
 		try {
 			if (object(manga.user).inLibrary !== inLibrary) {
 				const payload = await write(
 					client,
 					'updateManga',
 					{ id, patch: { inLibrary } },
-					`manga { ${client.mangaFields()} }`,
+					mangaSelection,
 					outcome,
 					[id],
 				);
 				manga = object(payload.manga);
 			}
-			if (ids.length || (clear && currentIds.length)) {
+			if (Object.keys(patch).length) {
 				const payload = await write(
 					client,
 					'updateMangaCategories',
-					{ id, patch: clear ? { clearCategories: true } : { addToCategories: ids } },
-					`manga { ${client.mangaFields()} categories { nodes { ${categoryFields} } } }`,
+					{ id, patch },
+					mangaSelection,
 					outcome,
 					[id],
 				);

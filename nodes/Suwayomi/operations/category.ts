@@ -7,20 +7,17 @@ import {
 	SuwayomiError,
 	type RecordData,
 } from '../transport';
-import { list, order } from '../pagination';
-import {
-	afterWrite,
-	categoryFields,
-	choice,
-	integer,
-	receipt,
-	write,
-	type Parameter,
-} from '../shared';
+import { list, listOffset, order } from '../pagination';
+import { afterWrite, categoryFields, choice, receipt, write, type Parameter } from '../shared';
+export function categoryId(value: unknown): number {
+	return value === 0 || value === '0' ? 0 : positiveId(value);
+}
+
 export async function categories(
 	client: Client,
 	maxPages = 1000,
 	limit = Infinity,
+	offset = 0,
 ): Promise<RecordData[]> {
 	return (
 		await list(
@@ -31,9 +28,9 @@ export async function categories(
 			limit,
 			{},
 			{},
-			{ order: order('ORDER'), maxPages },
+			{ order: order('ORDER'), maxPages, offset },
 		)
-	).map((category) => ({ ...category, categoryId: positiveId(category.id) }));
+	).map((category) => ({ ...category, categoryId: categoryId(category.id) }));
 }
 export function validateCategories(
 	all: RecordData[],
@@ -56,47 +53,42 @@ export async function categoryAction(
 	limit: number,
 ): Promise<RecordData[]> {
 	const options = object(p('options', {}));
-	if (operation === 'getMany')
-		return categories(client, positiveId(options.maxPages ?? 1000), limit);
-	const fields = object(p(operation === 'create' ? 'additionalFields' : 'updateFields', {}));
+	if (operation === 'loadCategories')
+		return categories(
+			client,
+			positiveId(options.maxPages ?? 1000),
+			limit,
+			listOffset(p('pagination', {}), limit),
+		);
 	const all = await categories(client);
 	const outcome = receipt();
-	if (operation === 'create' || operation === 'update') {
-		const patch: RecordData = {};
-		if (operation === 'create' || fields.name !== undefined) {
-			const name = String(operation === 'create' ? p('name') : fields.name).trim();
-			if (!name) throw new SuwayomiError('Enter a category name');
-			if (name.toLowerCase() === 'default')
-				throw new SuwayomiError('Default is reserved for the built-in category');
-			patch.name = name;
-		}
-		if (fields.default !== undefined) patch.default = bool(fields.default);
-		for (const key of ['includeInUpdate', 'includeInDownload'])
-			if (fields[key] !== undefined)
-				patch[key] = choice(fields[key], ['UNSET', 'INCLUDE', 'EXCLUDE'], key);
-		if (operation === 'create' && fields.position !== undefined) {
-			patch.order = positiveId(fields.position);
-			if (Number(patch.order) > all.filter((c) => !c.isDefaultCategory).length + 1)
-				throw new SuwayomiError('Position exceeds the number of categories plus one');
-		}
-		if (!Object.keys(patch).length) throw new SuwayomiError('Add at least one Update Field');
+	if (operation === 'createCategory' || operation === 'editCategory') {
+		const name = String(p('name', '')).trim();
+		if (!name || name.toLowerCase() === 'default')
+			throw new SuwayomiError('Enter a valid category name');
+		const patch: RecordData = { name };
 		let input: RecordData = patch;
-		if (operation === 'update') {
+		if (operation === 'editCategory') {
 			const id = positiveId(p('categoryId'));
-			const [target] = validateCategories(all, [id], true);
-			if (target.isDefaultCategory && (patch.name !== undefined || patch.default !== undefined))
-				throw new SuwayomiError(
-					'The built-in category only supports update and download inclusion settings',
-				);
-			if (patch.name !== undefined && all.some((c) => c.id !== id && c.name === patch.name))
+			validateCategories(all, [id]);
+			const defaultSetting = choice(
+				p('editDefaultCategory', 'keep'),
+				['keep', 'enable', 'disable'],
+				'default category setting',
+			);
+			if (defaultSetting !== 'keep') patch.default = defaultSetting === 'enable';
+			if (all.some((c) => c.id !== id && c.name === name))
 				throw new SuwayomiError('A category with this name already exists');
 			input = { id, patch };
 			outcome.requestedIds = [id];
-		} else if (all.some((c) => c.name === patch.name))
-			throw new SuwayomiError('A category with this name already exists');
+		} else {
+			if (all.some((c) => c.name === name))
+				throw new SuwayomiError('A category with this name already exists');
+			patch.default = bool(p('defaultCategory', false));
+		}
 		const payload = await write(
 			client,
-			operation === 'create' ? 'createCategory' : 'updateCategory',
+			operation === 'createCategory' ? 'createCategory' : 'updateCategory',
 			input,
 			`category { ${categoryFields} }`,
 			outcome,
@@ -120,7 +112,7 @@ export async function categoryAction(
 	const id = positiveId(p('categoryId'));
 	validateCategories(all, [id]);
 	outcome.requestedIds = [id];
-	if (operation === 'delete') {
+	if (operation === 'deleteCategory') {
 		const payload = await write(
 			client,
 			'deleteCategory',
@@ -145,10 +137,12 @@ export async function categoryAction(
 			afterWrite(error, outcome);
 		}
 	}
-	if (operation === 'move') {
-		const position = integer(p('position'), 1, 'position');
-		if (position > all.filter((c) => !c.isDefaultCategory).length)
-			throw new SuwayomiError('Position exceeds the number of ordinary categories');
+	if (operation === 'reorderCategories') {
+		const targetId = positiveId(p('targetCategoryId'));
+		validateCategories(all, [targetId]);
+		if (targetId === id) return [{ ...outcome, categoryId: id }];
+		const position =
+			all.filter((c) => !c.isDefaultCategory).findIndex((c) => c.id === targetId) + 1;
 		const payload = await write(
 			client,
 			'updateCategoryOrder',
