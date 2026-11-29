@@ -48,6 +48,7 @@ export const operations: Record<string, Action[]> = {
 		['Clear Queue', 'clear', 'Clear the download queue'],
 		['Move', 'move', 'Move a download queue item'],
 	],
+	backup: [['Export', 'export', 'Export a Suwayomi backup']],
 	api: [['Execute', 'request', 'Make a custom Suwayomi API call']],
 };
 const names: Record<string, string> = {
@@ -59,6 +60,7 @@ const names: Record<string, string> = {
 	chapter: 'Chapter',
 	category: 'Categories',
 	download: 'Download Queue',
+	backup: 'Backup',
 	api: 'Custom API Call',
 };
 const options = (
@@ -210,6 +212,16 @@ function propertiesMangaLocator(): INodeProperties {
 		description: 'Select the manga whose chapters you want to choose from',
 	};
 }
+export const backupFlags = [
+	['Categories', 'includeCategories'],
+	['Chapters', 'includeChapters'],
+	['Client Data', 'includeClientData'],
+	['History', 'includeHistory'],
+	['Library Entries', 'includeManga'],
+	['Server Settings', 'includeServerSettings'],
+	['Tracking', 'includeTracking'],
+] as const;
+
 export const properties: INodeProperties[] = [
 	{
 		displayName: 'Resource',
@@ -233,9 +245,29 @@ export const properties: INodeProperties[] = [
 		if (resource === 'browse') property.default = 'getSources';
 		if (resource === 'download') property.default = 'getQueue';
 		if (resource === 'manga' || resource === 'chapter') property.default = 'get';
+		if (resource === 'backup') property.default = 'export';
 		if (resource === 'api') property.default = 'request';
 		return property;
 	}),
+	{
+		...collection(
+			'Backup Contents',
+			'backupContents',
+			backupFlags.map(([label, key]) =>
+				boolean(
+					label,
+					key,
+					true,
+					key === 'includeServerSettings'
+						? 'Whether to include server settings, which requires permission to manage settings'
+						: `Whether to include ${label.toLowerCase()}`,
+				),
+			),
+			'backup',
+			['export'],
+		),
+		description: 'Suwayomi uses its defaults for any contents you leave unset',
+	},
 	{
 		displayName: 'Source',
 		name: 'sourceId',

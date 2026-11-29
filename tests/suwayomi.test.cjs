@@ -91,8 +91,8 @@ const download = (id = 11, position = 0, state = 'ERROR') => ({
 	manga: manga(),
 });
 
-test('all 33 actions use valid GraphQL contracts and real n8n parameter normalization', async (t) => {
-	assert.equal(Object.values(operations).flat().length, 33);
+test('all 34 actions use valid GraphQL contracts and real n8n parameter normalization', async (t) => {
+	assert.equal(Object.values(operations).flat().length, 34);
 	for (const [resource, actions] of Object.entries(operations))
 		for (const [, operation] of actions)
 			await t.test(`${resource}/${operation}`, async () => {
@@ -134,6 +134,32 @@ test('all 33 actions use valid GraphQL contracts and real n8n parameter normaliz
 				}
 			});
 });
+test('backup export downloads the original gzip file through the instance subpath', async () => {
+	const api = fixture();
+	const [items] = await run({ resource: 'backup' }, api, {
+		credentials: { ...cred, baseUrl: cred.baseUrl + '/suwayomi' },
+		normalizeForm: true,
+	});
+	assert.deepEqual(api.calls.map(({ url, method }) => [url, method]), [
+		[cred.baseUrl + '/suwayomi/api/graphql', 'POST'],
+		[cred.baseUrl + '/suwayomi/api/graphql/files/backup/token', 'GET'],
+	]);
+	assert.deepEqual(api.calls[0].body.variables, { input: {} });
+	assert.equal(api.calls[1].disableFollowRedirect, true);
+	const { binary, json } = items[0];
+	assert.equal(json.fileName, 'Suwayomi.tachibk');
+	assert.equal(binary.data.fileName, json.fileName);
+	assert.equal(binary.data.mimeType, 'application/gzip');
+	assert.equal(require('node:zlib').gunzipSync(Buffer.from(binary.data.data, 'base64')).toString(), 'backup fixture');
+});
+
+test('backup content options preserve explicit false and omit unset flags', async () => {
+	const api = fixture();
+	const backupContents = { includeChapters: false, includeHistory: true, includeServerSettings: false };
+	await run({ resource: 'backup', backupContents }, api, { normalizeForm: true });
+	assert.deepEqual(api.calls[0].body.variables, { input: { flags: backupContents } });
+});
+
 test('new nodes default to the library and old operation aliases are removed', () => {
 	assert.equal(normalize({}).resource, 'library');
 	for (const resource of Object.keys(operations)) {

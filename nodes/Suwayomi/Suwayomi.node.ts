@@ -16,7 +16,7 @@ import {
 	type INodeType,
 	type INodeTypeDescription,
 } from 'n8n-workflow';
-import { properties, operations } from './properties';
+import { backupFlags, properties, operations } from './properties';
 import { sourceFields, escapeLike, getChapter } from './shared';
 import { categories, categoryAction } from './operations/category';
 import { chapterAction, exportCbz } from './operations/chapter';
@@ -58,7 +58,7 @@ export class Suwayomi implements INodeType {
 		group: ['input', 'output'],
 		version: 1,
 		subtitle: '={{$parameter["operation"] + ": " + $parameter["resource"]}}',
-		description: 'Manage Suwayomi libraries, updates, history, sources, chapters, and downloads',
+		description: 'Manage Suwayomi libraries, updates, history, sources, chapters, downloads, and backups',
 		defaults: { name: 'Suwayomi' },
 		inputs: [NodeConnectionTypes.Main],
 		outputs: [NodeConnectionTypes.Main],
@@ -300,6 +300,25 @@ export class Suwayomi implements INodeType {
 				if (resource === 'chapter' && operation === 'exportCbz') {
 					const item = await exportCbz(client, p, this);
 					output.push({ ...item, pairedItem: { item: itemIndex } });
+					continue;
+				}
+				if (resource === 'backup') {
+					const contents = object(param('backupContents', {}));
+					const flags: Record<string, boolean> = {};
+					for (const [, key] of backupFlags) {
+						if (contents[key] !== undefined) flags[key] = bool(contents[key]);
+					}
+					const { stream, fileName } = await client.backup(flags);
+					try {
+						const binary = await this.helpers.prepareBinaryData(stream, fileName, 'application/gzip');
+						output.push({
+							json: { fileName },
+							binary: { data: binary },
+							pairedItem: { item: itemIndex },
+						});
+					} finally {
+						stream.destroy();
+					}
 					continue;
 				}
 				switch (resource) {

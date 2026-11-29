@@ -241,13 +241,55 @@ export class Client {
 		stream: Readable;
 		fileName: string;
 	}> {
+		return this.downloadFile({
+			path: `/api/v1/chapter/${id}/download`,
+			qs: { markAsRead: false },
+			fallbackName: `chapter-${id}.cbz`,
+			extension: '.cbz',
+			label: 'Chapter archive',
+			signature: Buffer.from([0x50, 0x4b, 3, 4]),
+			format: 'a CBZ/ZIP archive',
+			maxBytes,
+			timeout,
+		});
+	}
+	async backup(flags: Record<string, boolean>): Promise<{ stream: Readable; fileName: string }> {
+		const input = Object.keys(flags).length ? { flags } : {};
+		const { url } = await this.mutate('createBackup', input, 'url');
+		if (typeof url !== 'string' || !url)
+			throw new SuwayomiError('Suwayomi did not return a backup download path');
+		return this.downloadFile({
+			path: url,
+			fallbackName: 'suwayomi-backup.tachibk',
+			extension: '.tachibk',
+			label: 'Backup file',
+			signature: Buffer.from([0x1f, 0x8b, 0x08]),
+			format: 'a gzip-compressed backup',
+			maxBytes: Infinity,
+			timeout: 120000,
+		});
+	}
+	private async downloadFile({
+		path, qs, fallbackName, extension, label, signature, format, maxBytes, timeout,
+	}: {
+		path: string;
+		qs?: IHttpRequestOptions['qs'];
+		fallbackName: string;
+		extension: string;
+		label: string;
+		signature: Buffer;
+		format: string;
+		maxBytes: number;
+		timeout: number;
+	}): Promise<{ stream: Readable; fileName: string }> {
+		const url = this.instanceUrl(path);
 		await this.authenticate();
 		let raw: unknown;
 		try {
 			raw = await this.request({
 				method: 'GET',
-				url: this.instanceUrl(`/api/v1/chapter/${id}/download`),
-				qs: { markAsRead: false },
+				url,
+				...(qs ? { qs } : {}),
 				headers: this.headers(true),
 				encoding: 'stream',
 				returnFullResponse: true,
@@ -260,25 +302,25 @@ export class Client {
 			// execute() wraps this error; do not expose transport configuration or credentials.
 			// eslint-disable-next-line @n8n/community-nodes/require-node-api-error
 			throw new SuwayomiError(
-				`Chapter archive request failed${status ? ` (HTTP ${status})` : ''}; confirm the chapter download is complete and check account permissions`,
+				`${label} request failed${status ? ` (HTTP ${status})` : ''}; check account permissions`,
 			);
 		}
 		const response = object(raw);
 		const source = response.body;
 		if (!(source instanceof Readable))
-			throw new SuwayomiError('Suwayomi did not return an archive stream');
+			throw new SuwayomiError(`Suwayomi did not return a file stream for ${label.toLowerCase()}`);
 		const headers = object(response.headers ?? {});
 		const status = Number(response.statusCode);
 		if (status !== 200 || Number(headers['content-length']) > maxBytes) {
 			source.destroy();
 			throw new SuwayomiError(
 				status !== 200
-					? 'Chapter archive request did not return HTTP 200'
-					: 'Chapter archive exceeds Maximum File Size',
+					? `${label} request did not return HTTP 200`
+					: `${label} exceeds Maximum File Size`,
 			);
 		}
 		const disposition = String(headers['content-disposition'] ?? '');
-		let fileName = /filename="([^"]+)"/i.exec(disposition)?.[1] ?? `chapter-${id}.cbz`;
+		let fileName = /filename="([^"]+)"/i.exec(disposition)?.[1] ?? fallbackName;
 		const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition)?.[1];
 		if (encoded) {
 			try {
@@ -295,8 +337,8 @@ export class Client {
 			.replace(/^\.+/, '')
 			.trim()
 			.slice(0, 180);
-		if (!fileName) fileName = `chapter-${id}.cbz`;
-		if (!fileName.toLowerCase().endsWith('.cbz')) fileName += '.cbz';
+		if (!fileName) fileName = fallbackName;
+		if (!fileName.toLowerCase().endsWith(extension)) fileName += extension;
 		const stream = Readable.from(
 			(async function* () {
 				let bytes = 0;
@@ -307,7 +349,7 @@ export class Client {
 					() =>
 						source.destroy(
 							new SuwayomiError(
-								'Chapter archive transfer timed out; increase Request Timeout or check connectivity',
+								`${label} transfer timed out; check connectivity`,
 							),
 						),
 					timeout,
@@ -317,26 +359,26 @@ export class Client {
 						const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
 						bytes += chunk.length;
 						if (bytes > maxBytes)
-							throw new SuwayomiError('Chapter archive exceeds Maximum File Size');
-						if (prefix.length < 4) {
+							throw new SuwayomiError(`${label} exceeds Maximum File Size`);
+						if (prefix.length < signature.length) {
 							prefix = Buffer.concat([prefix, chunk]);
-							if (prefix.length < 4) continue;
-							if (!prefix.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 3, 4])))
-								throw new SuwayomiError('Suwayomi did not return a CBZ/ZIP archive');
+							if (prefix.length < signature.length) continue;
+							if (!prefix.subarray(0, signature.length).equals(signature))
+								throw new SuwayomiError(`Suwayomi did not return ${format}`);
 							yield prefix;
 						} else yield chunk;
 					}
-					if (bytes < 4)
-						throw new SuwayomiError('Suwayomi returned an empty or invalid chapter archive');
+					if (bytes < signature.length)
+						throw new SuwayomiError(`Suwayomi returned an empty or invalid ${label.toLowerCase()}`);
 					const expected = Number(headers['content-length']);
 					if (Number.isFinite(expected) && expected >= 0 && bytes !== expected)
-						throw new SuwayomiError('Chapter archive transfer was incomplete; retry the export');
+						throw new SuwayomiError(`${label} transfer was incomplete; retry the export`);
 				} catch (error) {
 					// Stream failures can contain authenticated request details; keep the public message safe.
 					throw error instanceof SuwayomiError
 						? error
 						: new SuwayomiError(
-								'Chapter archive transfer failed; check connectivity and retry the export',
+								`${label} transfer failed; check connectivity and retry the export`,
 							);
 				} finally {
 					// eslint-disable-next-line @n8n/community-nodes/no-restricted-globals

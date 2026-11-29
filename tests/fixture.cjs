@@ -183,7 +183,14 @@ ${['Start', 'Stop', 'Clear'].map((t) => `input ${t}DownloaderInput { clientMutat
 ${['EnqueueChapterDownload', 'DequeueChapterDownload', 'DeleteDownloadedChapter'].map((t) => `input ${t}Input { id:Int! }\ninput ${t}sInput { ids:[Int!]! }`).join('\n')}
 type DeleteDownloadedChapterPayload { chapters:ChapterType! }
 type DeleteDownloadedChaptersPayload { chapters:[ChapterType!]! }
+input PartialBackupFlagsInput {
+includeCategories:Boolean includeChapters:Boolean includeClientData:Boolean includeHistory:Boolean
+includeManga:Boolean includeServerSettings:Boolean includeTracking:Boolean
+}
+input CreateBackupInput { clientMutationId:String flags:PartialBackupFlagsInput }
+type CreateBackupPayload { url:String! }
 type Mutation {
+createBackup(input:CreateBackupInput):CreateBackupPayload!
 login(input:LoginInput!):LoginPayload! refreshToken(input:RefreshTokenInput!):RefreshTokenPayload!
 fetchSourceManga(input:FetchSourceMangaInput!):FetchSourceMangaPayload
 updateManga(input:UpdateMangaInput!):UpdateMangaPayload
@@ -399,6 +406,7 @@ function fixture({
 		},
 		updateCategoryOrder: () => ({ categories: categoryList }),
 		updateLibrary: () => ({ updateStatus: update }),
+		createBackup: () => ({ url: '/api/graphql/files/backup/token' }),
 		updateStop: () => ({ clientMutationId: null }),
 		reorderChapterDownload: ({ input }) => {
 			const i = queue.queue.findIndex((q) => q.chapter.id === input.chapterId);
@@ -449,6 +457,13 @@ function fixture({
 		storedChapters,
 		request: async (options) => {
 			calls.push(options);
+			if (options.method === 'GET' && new URL(options.url).pathname.endsWith('/api/graphql/files/backup/token')) {
+				return {
+					statusCode: 200,
+					headers: { 'content-disposition': 'attachment; filename="Suwayomi.tachibk"' },
+					body: require('node:stream').Readable.from([require('node:zlib').gzipSync('backup fixture')]),
+				};
+			}
 			if (
 				options.method === 'GET' &&
 				/\/chapter\/\d+\/download$/.test(new URL(options.url).pathname)
