@@ -196,6 +196,11 @@ export class Client {
 			this.setToken(object(data.refreshToken).accessToken);
 		}
 	}
+	async accessTokenForRequest(): Promise<string> {
+		await this.authenticate();
+		return this.accessToken;
+	}
+
 	async graphql(
 		query: string,
 		variables: RecordData = {},
@@ -270,7 +275,15 @@ export class Client {
 		});
 	}
 	private async downloadFile({
-		path, qs, fallbackName, extension, label, signature, format, maxBytes, timeout,
+		path,
+		qs,
+		fallbackName,
+		extension,
+		label,
+		signature,
+		format,
+		maxBytes,
+		timeout,
 	}: {
 		path: string;
 		qs?: IHttpRequestOptions['qs'];
@@ -347,19 +360,14 @@ export class Client {
 				// eslint-disable-next-line @n8n/community-nodes/no-restricted-globals
 				const timer = setTimeout(
 					() =>
-						source.destroy(
-							new SuwayomiError(
-								`${label} transfer timed out; check connectivity`,
-							),
-						),
+						source.destroy(new SuwayomiError(`${label} transfer timed out; check connectivity`)),
 					timeout,
 				);
 				try {
 					for await (const rawChunk of source) {
 						const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
 						bytes += chunk.length;
-						if (bytes > maxBytes)
-							throw new SuwayomiError(`${label} exceeds Maximum File Size`);
+						if (bytes > maxBytes) throw new SuwayomiError(`${label} exceeds Maximum File Size`);
 						if (prefix.length < signature.length) {
 							prefix = Buffer.concat([prefix, chunk]);
 							if (prefix.length < signature.length) continue;
@@ -404,55 +412,6 @@ export class Client {
 			throw new SuwayomiError(
 				'Suwayomi did not return a valid mutation payload; check the server before retrying',
 				{ writeUnknown: true },
-			);
-		}
-	}
-	async requestApi(
-		method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
-		path: string,
-		query: RecordData = {},
-		body?: IHttpRequestOptions['body'],
-	): Promise<unknown> {
-		const base = new URL(this.endpoint.slice(0, -'api/graphql'.length));
-		if (
-			!path.startsWith('/') ||
-			path.startsWith('//') ||
-			path.includes('\\') ||
-			path.includes('?') ||
-			path.includes('#')
-		)
-			throw new SuwayomiError(
-				'Enter an API path such as /api/v1/settings; use Query Parameters for query values',
-			);
-		const url = new URL(path.slice(1), base);
-		if (url.origin !== base.origin || !url.pathname.startsWith(base.pathname))
-			throw new SuwayomiError('The API path must stay within the configured Suwayomi instance');
-		await this.authenticate();
-		try {
-			return await this.request({
-				method,
-				url: url.toString(),
-				qs: query as IHttpRequestOptions['qs'],
-				...(body !== undefined ? { body } : {}),
-				headers: this.headers(true),
-				json: true,
-				timeout: 60000,
-				disableFollowRedirect: true,
-			});
-		} catch (error) {
-			const failure = error as {
-				statusCode?: number;
-				response?: { status?: number; statusCode?: number };
-			};
-			const status = failure.statusCode ?? failure.response?.status ?? failure.response?.statusCode;
-			// execute() supplies the node context; never expose the HTTP helper's request configuration.
-			// eslint-disable-next-line @n8n/community-nodes/require-node-api-error
-			throw new SuwayomiError(
-				`Suwayomi API call failed${status ? ` (HTTP ${status})` : ''}; check the endpoint and account permissions`,
-				{
-					httpCode: status ? String(status) : undefined,
-					writeUnknown: method !== 'GET' && status !== 401 && status !== 403,
-				},
 			);
 		}
 	}

@@ -129,7 +129,12 @@ type CategoryUpdateType { status:String! category:CategoryType! }
 type MangaUpdateType { status:String! manga:MangaType! }
 type LibraryUpdateStatus { jobsInfo:UpdaterJobsInfoType! categoryUpdates:[CategoryUpdateType!]! mangaUpdates:[MangaUpdateType!]! }
 type LastUpdateTimestampPayload { timestamp:LongString! }
+type GlobalMetaType { value:String! }
+input MetaConditionInput { key:String }
+type GlobalMetaNodeList { nodes:[GlobalMetaType!]! }
 type Query {
+meta(key:String!):GlobalMetaType!
+metas(first:Int,condition:MetaConditionInput):GlobalMetaNodeList!
 manga(id:Int!):MangaType! chapter(id:Int!):ChapterType! source(id:LongString!):SourceType! downloadStatus:DownloadStatus! libraryUpdateStatus:LibraryUpdateStatus! lastUpdateTimestamp:LastUpdateTimestampPayload!
 ${queryFields}
 }
@@ -319,6 +324,7 @@ function fixture({
 	categoryList = [defaultCategory, category],
 	downloads = [],
 } = {}) {
+	categoryList = structuredClone(categoryList);
 	const calls = [];
 	const schema = makeSchema();
 	const storedMangas = new Map(mangas.map((m) => [m.id, structuredClone(m)]));
@@ -353,6 +359,7 @@ function fixture({
 		return { chapter: c };
 	};
 	const roots = {
+		metas: () => ({ nodes: [] }),
 		manga: ({ id }) => getManga(id),
 		chapter: ({ id }) => getChapter(id),
 		source: () => source,
@@ -457,11 +464,16 @@ function fixture({
 		storedChapters,
 		request: async (options) => {
 			calls.push(options);
-			if (options.method === 'GET' && new URL(options.url).pathname.endsWith('/api/graphql/files/backup/token')) {
+			if (
+				options.method === 'GET' &&
+				new URL(options.url).pathname.endsWith('/api/graphql/files/backup/token')
+			) {
 				return {
 					statusCode: 200,
 					headers: { 'content-disposition': 'attachment; filename="Suwayomi.tachibk"' },
-					body: require('node:stream').Readable.from([require('node:zlib').gzipSync('backup fixture')]),
+					body: require('node:stream').Readable.from([
+						require('node:zlib').gzipSync('backup fixture'),
+					]),
 				};
 			}
 			if (

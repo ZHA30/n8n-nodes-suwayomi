@@ -3,7 +3,6 @@ import {
 	afterWrite,
 	categoryFields,
 	chapterOutput,
-	choice,
 	getManga,
 	mangaOutput,
 	mangaStats,
@@ -13,7 +12,7 @@ import {
 	type Parameter,
 } from '../shared';
 import { categories, validateCategories } from './category';
-import { chapterAction } from './chapter';
+import { loadChapters } from './chapter';
 import { libraryAction } from './library';
 export async function mangaAction(
 	client: Client,
@@ -29,31 +28,18 @@ export async function mangaAction(
 			p,
 			limit,
 		);
-	if (operation === 'getChapters') return chapterAction(client, operation, p, limit);
-	if (operation === 'get') {
-		const include = p('include', []) as string[];
-		if (
-			!Array.isArray(include) ||
-			include.some((v) => !['categories', 'statistics', 'reading'].includes(v))
-		)
-			throw new SuwayomiError('Select valid Include fields');
-		const extra = [
-			include.includes('categories') ? `categories { nodes { ${categoryFields} } }` : '',
-			include.includes('statistics') ? mangaStats : '',
-			include.includes('reading')
-				? 'user { firstUnreadChapter { id name } latestReadChapter { id name } lastReadChapter { id name user { lastReadAt } } }'
-				: '',
-		].join(' ');
-		return [mangaOutput(await getManga(client, id, extra))];
+	if (operation === 'loadChapters') return loadChapters(client, p, limit);
+	if (operation === 'loadDetails') {
+		const fields = `categories { nodes { ${categoryFields} } } ${mangaStats} user { firstUnreadChapter { id name } }`;
+		return [mangaOutput(await getManga(client, id, fields))];
 	}
 	if (operation === 'refresh') {
-		const scope = choice(p('refreshScope', 'both'), ['both', 'manga', 'chapters'], 'refresh scope');
 		const outcome = receipt([id]);
 		let response;
 		try {
 			response = await client.graphql(
 				`mutation SuwayomiAction($input: FetchMangaAndChaptersInput!) { fetchMangaAndChapters(input: $input) { manga { ${client.mangaFields()} } chapters { ${client.chapterFields()} } } }`,
-				{ input: { id, fetchManga: scope !== 'chapters', fetchChapters: scope !== 'manga' } },
+				{ input: { id, fetchManga: true, fetchChapters: true } },
 				true,
 			);
 		} catch (error) {
@@ -84,7 +70,7 @@ export async function mangaAction(
 			afterWrite(error, outcome);
 		}
 	}
-	if (operation === 'changeCategories') {
+	if (operation === 'setCategories') {
 		const value = p('categoryIds', []);
 		if (!Array.isArray(value))
 			throw new SuwayomiError('Select categories or leave the selection empty');

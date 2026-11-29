@@ -1,22 +1,5 @@
-import {
-	Client,
-	object,
-	positiveId,
-	records,
-	sourceId,
-	SuwayomiError,
-	type RecordData,
-} from '../transport';
-import {
-	afterWrite,
-	chapterOutput,
-	choice,
-	integer,
-	present,
-	receipt,
-	write,
-	type Parameter,
-} from '../shared';
+import { Client, object, positiveId, records, SuwayomiError, type RecordData } from '../transport';
+import { afterWrite, chapterOutput, choice, receipt, write, type Parameter } from '../shared';
 import { chapterWrites } from './chapter';
 export async function queue(client: Client, detailed = true): Promise<RecordData> {
 	const { data } = await client.graphql(
@@ -47,38 +30,21 @@ export async function downloadAction(
 	client: Client,
 	operation: string,
 	p: Parameter,
-	limit: number,
 ): Promise<RecordData[]> {
-	if (operation === 'getQueue') {
-		const view = choice(p('queueOutput', 'items'), ['items', 'summary'], 'queue output');
-		operation = view === 'summary' ? 'getStatus' : 'getMany';
-	}
-	if (operation === 'getStatus') return [queueSummary(await queue(client, false))];
-	if (operation === 'getMany' || operation === 'retryFailed') {
-		const filters = object(p('filters', {}));
-		const state =
-			operation === 'retryFailed'
-				? 'ERROR'
-				: present(filters.state)
-					? choice(filters.state, ['QUEUED', 'DOWNLOADING', 'FINISHED', 'ERROR'], 'download state')
-					: undefined;
-		const mangaId = present(filters.mangaId) ? positiveId(filters.mangaId) : undefined;
-		const source = present(filters.sourceId) ? sourceId(filters.sourceId) : undefined;
+	if (operation === 'loadQueue') {
 		const status = await queue(client);
-		const items = records(status.queue).filter(
-			(item) =>
-				(!state || item.state === state) &&
-				(!mangaId || object(item.manga).id === mangaId) &&
-				(!source || object(item.manga).sourceId === source),
-		);
-		if (operation === 'getMany')
-			return items.slice(0, limit).map((item) => ({
-				...item,
-				chapterId: positiveId(object(item.chapter).id),
-				mangaId: positiveId(object(item.manga).id),
-				chapter: chapterOutput(object(item.chapter)),
-			}));
-		if (!items.length) return [{ ...receipt(), reason: 'No failed downloads matched the filters' }];
+		const items = records(status.queue).map((item) => ({
+			...item,
+			chapterId: positiveId(object(item.chapter).id),
+			mangaId: positiveId(object(item.manga).id),
+			chapter: chapterOutput(object(item.chapter)),
+		}));
+		return [{ ...queueSummary(status), queue: items }];
+	}
+	if (operation === 'retryFailed') {
+		const status = await queue(client);
+		const items = records(status.queue).filter((item) => item.state === 'ERROR');
+		if (!items.length) return [{ ...receipt(), reason: 'No failed downloads' }];
 		return [
 			await chapterWrites(
 				client,
@@ -88,11 +54,11 @@ export async function downloadAction(
 		];
 	}
 	const outcome = receipt();
-	if (['start', 'stop', 'clear'].includes(operation)) {
+	if (['startDownloads', 'pauseDownloads', 'clearQueue'].includes(operation)) {
 		const name =
-			operation === 'start'
+			operation === 'startDownloads'
 				? 'startDownloader'
-				: operation === 'stop'
+				: operation === 'pauseDownloads'
 					? 'stopDownloader'
 					: 'clearDownloader';
 		const payload = await write(
@@ -108,17 +74,17 @@ export async function downloadAction(
 			afterWrite(error, outcome);
 		}
 	}
-	if (operation === 'move') {
-		const id = positiveId(p('chapterId'));
-		const position = integer(p('position'), 0, 'position');
+	if (operation === 'reorderQueue') {
+		const id = positiveId(p('queueChapterId'));
+		const targetId = positiveId(p('targetChapterId'));
 		outcome.requestedIds = [id];
 		outcome.chapterId = id;
 		const current = await queue(client);
 		const items = records(current.queue);
 		const index = items.findIndex((item) => object(item.chapter).id === id);
 		if (index === -1) return [{ ...outcome, reason: 'Chapter is no longer in the shared queue' }];
-		if (position >= items.length)
-			throw new SuwayomiError('Position exceeds the current shared queue length');
+		const position = items.findIndex((item) => object(item.chapter).id === targetId);
+		if (position === -1) throw new SuwayomiError('Target chapter is no longer in the shared queue');
 		if (index === position)
 			return [{ ...outcome, reason: 'Chapter is already at this position', position }];
 		const payload = await write(

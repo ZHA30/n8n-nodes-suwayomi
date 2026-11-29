@@ -1,4 +1,12 @@
-import type { ICredentialType, INodeProperties, Icon } from 'n8n-workflow';
+import type {
+	IAuthenticate,
+	ICredentialType,
+	IHttpRequestHelper,
+	INodeProperties,
+	Icon,
+} from 'n8n-workflow';
+import { Client, SuwayomiError } from '../nodes/Suwayomi/transport';
+
 export class SuwayomiApi implements ICredentialType {
 	name = 'suwayomiApi';
 	displayName = 'Suwayomi API';
@@ -7,7 +15,76 @@ export class SuwayomiApi implements ICredentialType {
 		dark: 'file:../nodes/Suwayomi/suwayomi-official.svg',
 	};
 	documentationUrl = 'https://github.com/Suwayomi/Suwayomi-Server';
+	preAuthentication = async function (
+		this: IHttpRequestHelper,
+		credentials: Parameters<NonNullable<ICredentialType['preAuthentication']>>[0],
+	) {
+		if (credentials.authentication !== 'uiLogin') return {};
+		const client = new Client((options) => this.helpers.httpRequest(options), {
+			baseUrl: String(credentials.baseUrl ?? ''),
+			authentication: 'uiLogin',
+			username: String(credentials.username ?? ''),
+			password: String(credentials.password ?? ''),
+		});
+		return { accessToken: await client.accessTokenForRequest() };
+	};
+
+	authenticate: IAuthenticate = async (credentials, request) => {
+		// HTTP Request uses uri and the legacy redirect fields, while the modern helper uses url.
+		const options = request as typeof request & {
+			uri?: string;
+			followRedirect?: boolean;
+			followAllRedirects?: boolean;
+		};
+		const base = new URL(String(credentials.baseUrl));
+		const destination = new URL(options.uri ?? options.url, options.baseURL);
+		const path = base.pathname.replace(/\/+$/, '');
+		if (
+			!['http:', 'https:'].includes(base.protocol) ||
+			base.username ||
+			base.password ||
+			base.search ||
+			base.hash ||
+			destination.origin !== base.origin ||
+			destination.username ||
+			destination.password ||
+			(destination.pathname !== path && !destination.pathname.startsWith(`${path}/`))
+		)
+			throw new SuwayomiError('Request URL must stay within the configured Suwayomi instance');
+
+		const mode = credentials.authentication;
+		if (mode === 'none') return request;
+		const authorization =
+			mode === 'basicAuth'
+				? `Basic ${Buffer.from(`${credentials.username ?? ''}:${credentials.password ?? ''}`).toString('base64')}`
+				: `Bearer ${credentials.accessToken ?? ''}`;
+		if (mode !== 'basicAuth' && (mode !== 'uiLogin' || !credentials.accessToken))
+			throw new SuwayomiError(
+				'Suwayomi authentication is unavailable; check the credential settings',
+			);
+
+		const headers = Object.fromEntries(
+			Object.entries(request.headers ?? {}).filter(
+				([name]) => name.toLowerCase() !== 'authorization',
+			),
+		);
+		return {
+			...options,
+			headers: { ...headers, Authorization: authorization },
+			disableFollowRedirect: true,
+			followRedirect: false,
+			followAllRedirects: false,
+		};
+	};
+
 	properties: INodeProperties[] = [
+		{
+			displayName: 'Access Token',
+			name: 'accessToken',
+			type: 'hidden',
+			typeOptions: { expirable: true, password: true },
+			default: '',
+		},
 		{
 			displayName: 'Base URL',
 			name: 'baseUrl',

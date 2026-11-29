@@ -28,9 +28,7 @@ const {
 const cred = { baseUrl: 'http://127.0.0.1:4567', authentication: 'none' };
 const base = {
 	resource: 'manga',
-	operation: 'get',
-	returnAll: false,
-	limit: 50,
+	action: 'loadDetails',
 	sourceId: { mode: 'id', value: source.id },
 	mangaId: { mode: 'id', value: '7' },
 	chapterId: 11,
@@ -75,7 +73,7 @@ function run(
 	return node.execute.call(context);
 }
 const p = (resource, operation, extra = {}) => {
-	const parameters = { ...base, resource, operation, ...extra };
+	const parameters = { ...base, resource, action: operation, ...extra };
 	if (typeof parameters.chapterId === 'number')
 		parameters.chapterId = { mode: 'id', value: String(parameters.chapterId) };
 	return parameters;
@@ -91,8 +89,8 @@ const download = (id = 11, position = 0, state = 'ERROR') => ({
 	manga: manga(),
 });
 
-test('all 34 actions use valid GraphQL contracts and real n8n parameter normalization', async (t) => {
-	assert.equal(Object.values(operations).flat().length, 34);
+test('all 37 actions use valid GraphQL contracts and real n8n parameter normalization', async (t) => {
+	assert.equal(Object.values(operations).flat().length, 37);
 	for (const [resource, actions] of Object.entries(operations))
 		for (const [, operation] of actions)
 			await t.test(`${resource}/${operation}`, async () => {
@@ -103,18 +101,24 @@ test('all 34 actions use valid GraphQL contracts and real n8n parameter normaliz
 				}
 				const chapters = [chapter(11), chapter(12)];
 				chapters[0].user.lastReadAt = '1730000000';
-				if (['deleteDownload', 'exportCbz'].includes(operation))
+				if (['deleteDownloadedFiles', 'exportCbz'].includes(operation))
 					chapters[0].user.isDownloaded = true;
-				const api = fixture({ mangas: [m], chapters, downloads: [download(11), download(12, 1)] });
+				const api = fixture({
+					mangas: [m],
+					chapters,
+					downloads: [download(11), download(12, 1)],
+					categoryList: [
+						category,
+						{ ...category, id: 3, name: 'Other', order: 2 },
+						defaultCategory,
+					],
+				});
 				const extra = {
-					updateFields:
-						resource === 'category' ? { name: 'Changed' } : { isRead: false, lastPageRead: 0 },
 					name: 'New',
 					categoryIds: [2],
-					position: resource === 'category' ? 1 : 1,
-					chapterId: 11,
-					include: ['categories', 'statistics', 'reading'],
-					graphqlQuery: 'query { categories(first: 1) { nodes { id } } }',
+					targetCategoryId: 3,
+					queueChapterId: 12,
+					targetChapterId: 11,
 				};
 				const params = p(resource, operation, extra);
 				const normalized = normalize(params);
@@ -140,22 +144,32 @@ test('backup export downloads the original gzip file through the instance subpat
 		credentials: { ...cred, baseUrl: cred.baseUrl + '/suwayomi' },
 		normalizeForm: true,
 	});
-	assert.deepEqual(api.calls.map(({ url, method }) => [url, method]), [
-		[cred.baseUrl + '/suwayomi/api/graphql', 'POST'],
-		[cred.baseUrl + '/suwayomi/api/graphql/files/backup/token', 'GET'],
-	]);
+	assert.deepEqual(
+		api.calls.map(({ url, method }) => [url, method]),
+		[
+			[cred.baseUrl + '/suwayomi/api/graphql', 'POST'],
+			[cred.baseUrl + '/suwayomi/api/graphql/files/backup/token', 'GET'],
+		],
+	);
 	assert.deepEqual(api.calls[0].body.variables, { input: {} });
 	assert.equal(api.calls[1].disableFollowRedirect, true);
 	const { binary, json } = items[0];
 	assert.equal(json.fileName, 'Suwayomi.tachibk');
 	assert.equal(binary.data.fileName, json.fileName);
 	assert.equal(binary.data.mimeType, 'application/gzip');
-	assert.equal(require('node:zlib').gunzipSync(Buffer.from(binary.data.data, 'base64')).toString(), 'backup fixture');
+	assert.equal(
+		require('node:zlib').gunzipSync(Buffer.from(binary.data.data, 'base64')).toString(),
+		'backup fixture',
+	);
 });
 
 test('backup content options preserve explicit false and omit unset flags', async () => {
 	const api = fixture();
-	const backupContents = { includeChapters: false, includeHistory: true, includeServerSettings: false };
+	const backupContents = {
+		includeChapters: false,
+		includeHistory: true,
+		includeServerSettings: false,
+	};
 	await run({ resource: 'backup', backupContents }, api, { normalizeForm: true });
 	assert.deepEqual(api.calls[0].body.variables, { input: { flags: backupContents } });
 });
@@ -164,58 +178,34 @@ test('new nodes default to the library and old operation aliases are removed', (
 	assert.equal(normalize({}).resource, 'library');
 	for (const resource of Object.keys(operations)) {
 		const n = normalize({ resource });
-		assert.ok(operations[resource].some(([, op]) => op === n.operation));
+		assert.ok(operations[resource].some(([, op]) => op === n.action));
 	}
 	assert.equal(
 		operations.manga.some(([, op]) =>
-			['getLibrary', 'search', 'addManga', 'removeManga', 'setCategories'].includes(op),
+			['getLibrary', 'search', 'addManga', 'removeManga', 'changeCategories'].includes(op),
 		),
 		false,
 	);
 });
-test('hidden source filter values are removed for popular and latest in actual parameter normalization', () => {
-	for (const browseType of ['popular', 'latest']) {
-		const n = normalize(
-			p('browse', 'browseSource', {
-				browseType,
-				query: 'hidden',
-				options: { filterChanges: 'bad json', maxPages: 2, startPage: 1 },
-			}),
-		);
-		assert.equal(n.query, undefined);
-		assert.equal(n.filterChanges, undefined);
-		assert.equal(n.sourceFilters, undefined);
-		assert.equal(n.options.maxPages, 2);
-	}
-});
-test('empty update fields stay empty and false/zero survive save normalization', () => {
-	assert.deepEqual(normalize(p('chapter', 'update', { updateFields: {} })).updateFields, {});
-	assert.deepEqual(
-		normalize(p('chapter', 'update', { updateFields: { isRead: false, lastPageRead: 0 } }))
-			.updateFields,
-		{ isRead: false, lastPageRead: 0 },
-	);
-});
-test('Browse modes route to the source API and ignore hidden search parameters', async () => {
-	for (const browseType of ['popular', 'latest', 'search']) {
+test('source views route to the respective WebUI loads and expose filters only in Search', async () => {
+	for (const [operation, type] of [
+		['loadPopular', 'POPULAR'],
+		['loadLatest', 'LATEST'],
+		['searchSource', 'SEARCH'],
+	]) {
 		const api = fixture();
-		const [items] = await run(p('browse', 'browseSource', {
-			browseType,
-			query: browseType === 'search' ? '' : 'hidden query',
-			filterMode: browseType === 'search' ? 'json' : 'invalid hidden mode',
-			filterChanges: browseType === 'search' ? '[]' : 'invalid hidden JSON',
-			sourceFilters: { value: { stale: true } },
-		}), api);
+		const params = p('browse', operation);
+		const [items] = await run(params, api, { normalizeForm: true });
 		assert.equal(items[0].json.mangaId, 7);
-		const input = writes(api, 'fetchSourceManga')[0].body.variables.input;
-		assert.equal(input.type, browseType.toUpperCase());
-		assert.equal(input.query ?? '', '');
-		if (browseType !== 'search') assert.equal(input.filters, undefined);
+		assert.equal(writes(api, 'fetchSourceManga')[0].body.variables.input.type, type);
+		assert.equal(normalize(params).sourceFilters !== undefined, type === 'SEARCH');
 	}
 });
 test('queue summary hides item controls and ignores stale filters and invalid limits', async () => {
-	const parameters = p('download', 'getQueue', {
-		queueOutput: 'summary', limit: 0, returnAll: false,
+	const parameters = p('downloads', 'loadQueue', {
+		queueOutput: 'summary',
+		limit: 0,
+		returnAll: false,
 		filters: { state: 'invalid', mangaId: 0, sourceId: 'invalid' },
 	});
 	const normalized = normalize(parameters);
@@ -229,42 +219,61 @@ test('queue summary hides item controls and ignores stale filters and invalid li
 test('Change Categories replaces the final selection, deduplicates IDs and permits uncategorized', async () => {
 	const extraCategory = { ...category, id: 3, name: 'Finished' };
 	const api = fixture({ categoryList: [category, extraCategory, defaultCategory] });
-	const parameters = p('manga', 'changeCategories', { categoryIds: [3, 3], categoryMode: 'add' });
+	const parameters = p('manga', 'setCategories', { categoryIds: [3, 3], categoryMode: 'add' });
 	const normalized = normalize(parameters);
 	assert.equal(normalized.categoryMode, undefined);
 	const [[changed]] = await run(parameters, api, { normalizeForm: true });
 	assert.equal(changed.json.status, 'success');
-	assert.deepEqual(writes(api, 'updateMangaCategories')[0].body.variables.input.patch,
-		{ clearCategories: true, addToCategories: [3] });
-	assert.deepEqual(changed.json.manga.categories.nodes.map((c) => c.id), [3]);
-	const [[cleared]] = await run(p('manga', 'changeCategories', { categoryIds: [] }), api,
-		{ normalizeForm: true });
+	assert.deepEqual(writes(api, 'updateMangaCategories')[0].body.variables.input.patch, {
+		clearCategories: true,
+		addToCategories: [3],
+	});
+	assert.deepEqual(
+		changed.json.manga.categories.nodes.map((c) => c.id),
+		[3],
+	);
+	const [[cleared]] = await run(p('manga', 'setCategories', { categoryIds: [] }), api, {
+		normalizeForm: true,
+	});
 	assert.equal(cleared.json.status, 'success');
-	assert.deepEqual(writes(api, 'updateMangaCategories')[1].body.variables.input.patch,
-		{ clearCategories: true });
+	assert.deepEqual(writes(api, 'updateMangaCategories')[1].body.variables.input.patch, {
+		clearCategories: true,
+	});
 	assert.deepEqual(cleared.json.manga.categories.nodes, []);
-	const [[unchanged]] = await run(p('manga', 'changeCategories', { categoryIds: [] }), api);
+	const [[unchanged]] = await run(p('manga', 'setCategories', { categoryIds: [] }), api);
 	assert.equal(unchanged.json.status, 'noOp');
 	assert.equal(writes(api, 'updateMangaCategories').length, 2);
-	await assert.rejects(() => run(p('manga', 'changeCategories', { categoryIds: [999] }), api),
-		/owned by this account/i);
+	await assert.rejects(
+		() => run(p('manga', 'setCategories', { categoryIds: [999] }), api),
+		/owned by this account/i,
+	);
 	assert.equal(writes(api, 'updateMangaCategories').length, 2);
 });
 test('removed resource splits and action names fail before making requests', async () => {
 	for (const [resource, operation] of [
-		['source', 'getMany'], ['sourceManga', 'search'], ['sourceManga', 'filter'],
-		['library', 'addManga'], ['library', 'removeManga'], ['category', 'getManga'],
-		['manga', 'setCategories'], ['download', 'getStatus'], ['download', 'getMany'],
-		['chapter', 'requestDownload'], ['chapter', 'exportArchive'],
+		['source', 'getMany'],
+		['sourceManga', 'search'],
+		['sourceManga', 'filter'],
+		['library', 'addManga'],
+		['library', 'removeManga'],
+		['category', 'getManga'],
+		['manga', 'changeCategories'],
+		['download', 'getStatus'],
+		['download', 'getMany'],
+		['chapter', 'requestDownload'],
+		['chapter', 'exportArchive'],
 	]) {
 		const api = fixture();
-		await assert.rejects(() => run(p(resource, operation), api), /Unsupported resource or operation/);
+		await assert.rejects(
+			() => run(p(resource, operation), api),
+			/Unsupported resource or operation/,
+		);
 		assert.equal(api.calls.length, 0);
 	}
 });
 test('UI Login authenticates once, preserves input linking, and does not introspect', async () => {
 	const api = fixture();
-	const [items] = await run(p('manga', 'get'), api, {
+	const [items] = await run(p('manga', 'loadDetails'), api, {
 		count: 2,
 		credentials: { ...cred, authentication: 'uiLogin', username: 'alice', password: 'secret' },
 	});
@@ -333,6 +342,46 @@ test('credential testing uses an authenticated query through the supported n8n h
 	assert.match(result.message, /Unauthorized/);
 	assert.equal(new SuwayomiApi().name, 'suwayomiApi');
 });
+test('native HTTP Request credentials authenticate Suwayomi URLs and block redirects', async () => {
+	const credential = new SuwayomiApi();
+	const api = fixture();
+	const baseUrl = cred.baseUrl + '/suwayomi';
+	const data = { baseUrl, authentication: 'uiLogin', username: 'alice', password: 'secret' };
+	const login = await credential.preAuthentication.call(
+		{ helpers: { httpRequest: api.request } },
+		data,
+	);
+	assert.equal(api.calls[0].url, baseUrl + '/api/graphql');
+	const request = {
+		uri: baseUrl + '/api/graphql',
+		followRedirect: true,
+		headers: { authorization: 'old', Accept: 'application/json' },
+	};
+	const result = await credential.authenticate({ ...data, ...login }, request);
+	assert.deepEqual(result.headers, {
+		Accept: 'application/json',
+		Authorization: 'Bearer ' + login.accessToken,
+	});
+	assert.equal(result.followRedirect, false);
+	assert.equal(result.followAllRedirects, false);
+	assert.equal(result.disableFollowRedirect, true);
+	assert.equal(
+		(await credential.authenticate({ ...data, authentication: 'basicAuth' }, request)).headers
+			.Authorization,
+		'Basic ' + Buffer.from('alice:secret').toString('base64'),
+	);
+	assert.equal(
+		await credential.authenticate({ ...data, authentication: 'none' }, request),
+		request,
+	);
+	for (const uri of [cred.baseUrl + '/other', 'https://other.example/api/graphql']) {
+		await assert.rejects(
+			credential.authenticate({ ...data, ...login }, { uri }),
+			/configured Suwayomi instance/,
+		);
+	}
+});
+
 test('exact source IDs accept local and negative values and reject unsafe JS numbers', () => {
 	for (const id of [source.id, '0', '-1']) assert.equal(sourceId(id), id);
 	for (const id of [Number(source.id), '9223372036854775808', '1.2', ''])
@@ -370,7 +419,7 @@ test('local library filters apply before Limit and continue beyond nonmatching p
 	}));
 	const api = fixture({ mangas });
 	const [items] = await run(
-		p('library', 'getManga', { limit: 3, sortBy: 'ID', filters: { hasUnread: 'yes' } }),
+		p('library', 'loadCategory', { pagination: { limit: 3 }, filters: { hasUnread: 'yes' } }),
 		api,
 	);
 	assert.deepEqual(
@@ -384,7 +433,10 @@ test('local library sorts scan all candidates before selecting top results', asy
 		user: { ...manga().user, unreadCount: i },
 	}));
 	const [items] = await run(
-		p('library', 'getManga', { limit: 2, sortBy: 'UNREAD_COUNT', sortDirection: 'DESC' }),
+		p('library', 'loadCategory', {
+			pagination: { limit: 2 },
+			sort: { sortBy: 'UNREAD_COUNT', sortDirection: 'DESC' },
+		}),
 		fixture({ mangas }),
 	);
 	assert.deepEqual(
@@ -396,18 +448,21 @@ test('default category uses its actual row ID while category zero is not a magic
 	const m = manga();
 	m.categories = connection([]);
 	const api = fixture({ mangas: [m] });
-	await run(p('library', 'getManga', { filters: { categoryId: 4 } }), api);
+	await run(p('library', 'loadCategory', { categoryId: 4 }), api);
 	const call = api.calls.find((c) => c.body.query.includes('mangas(first:'));
 	assert.deepEqual(call.body.variables.filter.categoryId, { isNull: true });
+	const zero = fixture({ mangas: [m], categoryList: [{ ...defaultCategory, id: 0 }, category] });
+	const [[item]] = await run(p('library', 'loadCategory', { categoryId: 0 }), zero, {
+		normalizeForm: true,
+	});
+	assert.equal(item.json.mangaId, m.id);
 	await assert.rejects(
-		() => run(p('library', 'getManga', { filters: { categoryId: 0 } })),
-		/positive 32-bit/,
+		() => run(p('library', 'loadCategory', { categoryId: 0 })),
+		/owned by this account/,
 	);
 });
 test('optional library fields can be omitted without parsing empty IDs', async () => {
-	const [items] = await run(
-		p('library', 'getManga', { filters: { categoryId: '', sourceId: null } }),
-	);
+	const [items] = await run(p('library', 'loadCategory', { filters: { sourceId: null } }));
 	assert.equal(items.length, 1);
 });
 test('database page budget and repeated cursors fail without emitting truncated lists', async () => {
@@ -415,7 +470,7 @@ test('database page budget and repeated cursors fail without emitting truncated 
 	await assert.rejects(
 		() =>
 			run(
-				p('manga', 'getChapters', { returnAll: true, options: { maxPages: 1 } }),
+				p('manga', 'loadChapters', { returnAll: true, options: { maxPages: 1 } }),
 				fixture({ chapters }),
 			),
 		/Maximum Pages/,
@@ -430,7 +485,7 @@ test('database page budget and repeated cursors fail without emitting truncated 
 		},
 	});
 	await assert.rejects(
-		() => run(p('library', 'getManga', { returnAll: true }), api),
+		() => run(p('library', 'loadCategory', { returnAll: true }), api),
 		/did not advance/,
 	);
 });
@@ -541,7 +596,7 @@ test('source search has page budgets, deduplication, and capability checks for l
 		overrides: { source: () => ({ ...source, supportsLatest: false }) },
 	});
 	await assert.rejects(
-		() => run(p('browse', 'browseSource', { browseType: 'latest' }), unsupported),
+		() => run(p('browse', 'loadLatest', { browseType: 'latest' }), unsupported),
 		/does not support Latest/,
 	);
 	assert.equal(writes(unsupported, 'fetchSourceManga').length, 0);
@@ -591,14 +646,62 @@ test('category validation happens before library writes and partial membership i
 	assert.deepEqual(items[0].json.details.writeOutcome.completedSteps, ['updateManga']);
 	assert.equal(api.storedMangas.get(7).user.inLibrary, true);
 });
-test('remove library membership only clears categories when explicitly requested', async () => {
-	for (const clear of [false, true]) {
-		const api = fixture();
-		await run(p('manga', 'removeFromLibrary', { options: { clearCategories: clear } }), api);
-		assert.equal(writes(api, 'updateMangaCategories').length, clear ? 1 : 0);
-		assert.equal(writes(api, 'deleteDownloadedChapters').length, 0);
+test('explicit add-to-library selection replaces old categories, including an empty selection', async () => {
+	const other = { ...category, id: 3, name: 'Other' };
+	for (const ids of [[], [3]]) {
+		const m = manga();
+		m.user.inLibrary = false;
+		const api = fixture({ mangas: [m], categoryList: [category, other, defaultCategory] });
+		await run(p('manga', 'addToLibrary', { categoryAssignment: 'select', categoryIds: ids }), api, {
+			normalizeForm: true,
+		});
+		assert.deepEqual(
+			api.storedMangas.get(7).categories.nodes.map(({ id }) => id),
+			ids,
+		);
 	}
 });
+
+test('remove from library clears categories only when the WebUI setting is enabled', async () => {
+	for (const value of [undefined, 'false', 'true']) {
+		const api = fixture({
+			overrides: {
+				metas: ({ condition }) => {
+					assert.equal(condition.key, 'webUI_removeMangaFromCategories');
+					return { nodes: value === undefined ? [] : [{ value }] };
+				},
+			},
+		});
+		await run(p('manga', 'removeFromLibrary'), api);
+		const m = api.storedMangas.get(7);
+		assert.equal(m.user.inLibrary, false);
+		assert.deepEqual(
+			m.categories.nodes.map(({ id }) => id),
+			value === 'true' ? [] : [2],
+		);
+	}
+});
+
+test('updates and history use source order to break timestamp ties before applying Limit', async () => {
+	const chapters = [chapter(11), chapter(12)];
+	for (const c of chapters) {
+		c.fetchedAt = '1730000000';
+		c.user.lastReadAt = '1730000000';
+	}
+	chapters[0].sourceOrder = 5;
+	chapters[1].sourceOrder = 1;
+	for (const [resource, operation] of [
+		['updates', 'loadUpdates'],
+		['history', 'loadHistory'],
+	]) {
+		const [[item]] = await run(
+			p(resource, operation, { pagination: { limit: 1 } }),
+			fixture({ chapters }),
+		);
+		assert.equal(item.json.chapterId, 11);
+	}
+});
+
 test('updates use discovery time and current library membership, not upload date or added time', async () => {
 	const a = chapter(11);
 	a.fetchedAt = '1730000001';
@@ -607,7 +710,7 @@ test('updates use discovery time and current library membership, not upload date
 	b.fetchedAt = '1729999999';
 	const api = fixture({ chapters: [a, b] });
 	const [items] = await run(
-		p('updates', 'getMany', {
+		p('updates', 'loadUpdates', {
 			filters: { since: '2024-10-27T03:33:20Z', until: '2024-10-27T03:33:22Z' },
 		}),
 		api,
@@ -627,7 +730,7 @@ test('history includes partially read nonlibrary manga and excludes zero timesta
 	a.user.lastReadAt = '1730000000';
 	a.manga = { ...manga(), user: { ...manga().user, inLibrary: false } };
 	const api = fixture({ chapters: [a, chapter(12)] });
-	const [items] = await run(p('history', 'getMany'), api);
+	const [items] = await run(p('history', 'loadHistory'), api);
 	assert.deepEqual(
 		items.map((i) => i.json.id),
 		[11],
@@ -651,7 +754,7 @@ test('timestamps use explicit seconds/milliseconds and timezone-aware half-open 
 });
 test('entire update omits categories, rejects an active updater, and selected categories cannot be empty', async () => {
 	const api = fixture();
-	const [items] = await run(p('library', 'startUpdate'), api);
+	const [items] = await run(p('library', 'updateLibrary'), api);
 	assert.deepEqual(writes(api, 'updateLibrary')[0].body.variables.input, {});
 	assert.equal(items[0].json.status, 'accepted');
 	assert.equal(items[0].json.jobId, undefined);
@@ -670,20 +773,18 @@ test('entire update omits categories, rejects an active updater, and selected ca
 			}),
 		},
 	});
-	await assert.rejects(() => run(p('library', 'startUpdate'), running), /running/);
+	await assert.rejects(() => run(p('library', 'updateLibrary'), running), /running/);
 	assert.equal(writes(running, 'updateLibrary').length, 0);
-	await run(p('library', 'startUpdate', { options: { ifRunning: 'restart' } }), running);
-	assert.equal(writes(running, 'updateLibrary').length, 1);
 	await assert.rejects(
-		() => run(p('library', 'startUpdate', { updateScope: 'categories', categoryIds: [] })),
-		/at least one category/,
+		() => run(p('library', 'updateCategory', { categoryId: '' })),
+		/positive 32-bit/,
 	);
 });
 test('default category can be updated by scope but cannot be explicitly assigned', async () => {
 	const api = fixture();
-	await run(p('library', 'startUpdate', { updateScope: 'categories', categoryIds: [4] }), api);
+	await run(p('library', 'updateCategory', { categoryId: 4 }), api);
 	assert.deepEqual(writes(api, 'updateLibrary')[0].body.variables.input.categories, [4]);
-	await assert.rejects(() => run(p('manga', 'changeCategories', { categoryIds: [4] })), /built-in/);
+	await assert.rejects(() => run(p('manga', 'setCategories', { categoryIds: [4] })), /built-in/);
 });
 test('Refresh reports old data with source errors but never accepts a missing payload', async () => {
 	const api = fixture();
@@ -710,63 +811,28 @@ test('Refresh reports old data with source errors but never accepts a missing pa
 		/Actual source failure/,
 	);
 });
-test('chapter updates preserve false/zero and pure read flags do not invent timestamps', async () => {
-	const api = fixture();
-	await run(p('chapter', 'update', { updateFields: { isRead: false, lastPageRead: 0 } }), api);
-	assert.deepEqual(writes(api, 'updateChapters')[0].body.variables.input.patch, {
-		isRead: false,
-		lastPageRead: 0,
-	});
-	assert.ok(Number(api.storedChapters.get(11).user.lastReadAt) > 0);
-	const other = fixture();
-	await run(p('chapter', 'update', { updateFields: { isRead: true } }), other);
-	assert.equal(other.storedChapters.get(11).user.lastReadAt, '0');
-	await assert.rejects(
-		() => run(p('chapter', 'update', { updateFields: {} })),
-		/at least one Update Field/,
+test('one chapter menu action submits the selected chapters together', async () => {
+	const api = fixture({ chapters: [chapter(11), chapter(12)] });
+	const [[item]] = await run(
+		p('chapters', 'bookmark', {
+			chapterSelection: 'multiple',
+			chapterIds: '11, 12, 11',
+		}),
+		api,
+		{ normalizeForm: true },
 	);
-});
-test('chapter writes accept one ID per input and discard removed bulk form fields', async () => {
-	for (const [operation, mutation] of [
-		['update', 'updateChapters'],
-		['download', 'enqueueChapterDownloads'],
-		['cancelDownload', 'dequeueChapterDownloads'],
-		['deleteDownload', 'deleteDownloadedChapters'],
-	]) {
-		const chapters = [chapter(11), chapter(12)];
-		if (operation === 'deleteDownload')
-			chapters.forEach((c) => {
-				c.user.isDownloaded = true;
-			});
-		const api = fixture({ chapters });
-		const parameters = p('chapter', operation, {
-			chapterId: 11,
-			target: 'many',
-			chapterIds: { entries: [{ id: 12 }] },
-			updateFields: { isRead: true },
-		});
-		const form = normalize(parameters);
-		assert.equal(form.target, undefined);
-		assert.equal(form.chapterIds, undefined);
-		await run(parameters, api);
-		assert.deepEqual(writes(api, mutation)[0].body.variables.input.ids, [11]);
-	}
-	for (const operation of ['updateMany', 'markPreviousRead', 'getPages']) {
-		const api = fixture();
-		await assert.rejects(
-			() => run(p('chapter', operation), api),
-			/Unsupported resource or operation/,
-		);
-		assert.equal(api.calls.length, 0);
-	}
+	assert.deepEqual(writes(api, 'updateChapters')[0].body.variables.input, {
+		ids: [11, 12],
+		patch: { isBookmarked: true },
+	});
+	assert.deepEqual(item.json.processedIds, [11, 12]);
 });
 test('separate chapter input items each write their own ID and preserve item linking', async () => {
 	const api = fixture({ chapters: [chapter(11), chapter(12)] });
-	const [items] = await run(
-		(index) => p('chapter', 'update', { chapterId: 11 + index, updateFields: { isRead: true } }),
-		api,
-		{ count: 2, normalizeForm: true },
-	);
+	const [items] = await run((index) => p('chapters', 'markRead', { chapterId: 11 + index }), api, {
+		count: 2,
+		normalizeForm: true,
+	});
 	assert.deepEqual(
 		writes(api, 'updateChapters').map((call) => call.body.variables.input.ids),
 		[[11], [12]],
@@ -783,7 +849,7 @@ test('separate chapter input items each write their own ID and preserve item lin
 test('single chapter update checks existence and reports uncertain writes without retry', async () => {
 	const missing = fixture();
 	await assert.rejects(
-		() => run(p('chapter', 'update', { chapterId: 99, updateFields: { isRead: true } }), missing),
+		() => run(p('chapters', 'markRead', { chapterId: 99 }), missing),
 		/no longer exist/,
 	);
 	assert.equal(writes(missing, 'updateChapters').length, 0);
@@ -797,7 +863,7 @@ test('single chapter update checks existence and reports uncertain writes withou
 		}
 		return request(options);
 	};
-	const [items] = await run(p('chapter', 'update', { updateFields: { isRead: true } }), api, {
+	const [items] = await run(p('chapters', 'markRead'), api, {
 		continueOnFail: true,
 	});
 	const outcome = items[0].json.details.writeOutcome;
@@ -808,7 +874,7 @@ test('single chapter update checks existence and reports uncertain writes withou
 });
 test('download requests are accepted and cancel may leave shared queue work', async () => {
 	const api = fixture();
-	const [items] = await run(p('chapter', 'download'), api);
+	const [items] = await run(p('chapters', 'download'), api);
 	assert.equal(items[0].json.status, 'accepted');
 	assert.equal(items[0].json.results[0].user.isDownloaded, false);
 	const shared = fixture({
@@ -818,67 +884,61 @@ test('download requests are accepted and cancel may leave shared queue work', as
 			}),
 		},
 	});
-	const [cancel] = await run(p('chapter', 'cancelDownload'), shared);
+	const [cancel] = await run(p('chapters', 'removeFromQueue'), shared);
 	assert.equal(cancel[0].json.status, 'success');
 });
-test('bookmarked downloads are skipped unless explicitly included', async () => {
+test('download deletion follows the WebUI bookmark setting', async () => {
 	const c = chapter();
 	c.user.isDownloaded = true;
 	c.user.isBookmarked = true;
-	for (const include of [false, true]) {
-		const api = fixture({ chapters: [c] });
-		const [items] = await run(
-			p('chapter', 'deleteDownload', { options: { includeBookmarked: include } }),
-			api,
-		);
+	for (const include of [undefined, false, true]) {
+		const api = fixture({
+			chapters: [c],
+			overrides: {
+				metas: ({ condition }) => {
+					assert.equal(condition.key, 'webUI_deleteChaptersWithBookmark');
+					return { nodes: include === undefined ? [] : [{ value: String(include) }] };
+				},
+			},
+		});
+		const [items] = await run(p('chapters', 'deleteDownloadedFiles'), api);
 		assert.equal(writes(api, 'deleteDownloadedChapters').length, include ? 1 : 0);
 		assert.equal(items[0].json.status, include ? 'success' : 'noOp');
 	}
 });
-test('download status emits an empty snapshot while queue listing emits zero items', async () => {
-	const [status] = await run(p('download', 'getQueue', { queueOutput: 'summary' }));
+test('download queue emits an empty snapshot', async () => {
+	const [status] = await run(p('downloads', 'loadQueue', { queueOutput: 'summary' }));
 	assert.equal(status.length, 1);
 	assert.equal(status[0].json.queueCount, 0);
 	assert.equal(status[0].json.state, 'STOPPED');
-	assert.deepEqual((await run(p('download', 'getQueue')))[0], []);
-	assert.equal((await run(p('download', 'retryFailed')))[0][0].json.status, 'noOp');
+	assert.deepEqual(status[0].json.queue, []);
+	assert.equal((await run(p('downloads', 'retryFailed')))[0][0].json.status, 'noOp');
 });
-test('download filtering precedes Limit and retry selects only errors', async () => {
+test('download queue preserves order and retry selects only errors', async () => {
 	const api = fixture({ downloads: [download(11, 0, 'QUEUED'), download(12, 1, 'ERROR')] });
 	const [items] = await run(
-		p('download', 'getQueue', { limit: 1, filters: { state: 'ERROR' } }),
+		p('downloads', 'loadQueue', { limit: 1, filters: { state: 'ERROR' } }),
 		api,
 	);
-	assert.equal(items[0].json.chapter.id, 12);
-	await run(p('download', 'retryFailed'), api);
+	assert.equal(items[0].json.queue[1].chapterId, 12);
+	await run(p('downloads', 'retryFailed'), api);
 	assert.deepEqual(writes(api, 'enqueueChapterDownloads')[0].body.variables.input.ids, [12]);
 });
 test('category positions are one-based and download positions are zero-based', async () => {
-	await assert.rejects(() => run(p('category', 'move', { position: 0 })), /between 1/);
-	await assert.rejects(() => run(p('category', 'delete', { categoryId: 4 })), /built-in/);
+	await assert.rejects(
+		() => run(p('categories', 'reorderCategories', { targetCategoryId: 4 })),
+		/built-in/,
+	);
+	await assert.rejects(() => run(p('categories', 'deleteCategory', { categoryId: 4 })), /built-in/);
 	const api = fixture({ downloads: [download(11), download(12, 1)] });
-	await run(p('download', 'move', { chapterId: 12, position: 0 }), api);
+	await run(p('downloads', 'reorderQueue', { queueChapterId: 12, targetChapterId: 11 }), api);
 	assert.deepEqual(writes(api, 'reorderChapterDownload')[0].body.variables.input, {
 		chapterId: 12,
 		to: 0,
 	});
 });
-test('built-in category permits inclusion settings but protects identity and default flags', async () => {
-	await assert.rejects(
-		() => run(p('category', 'update', { categoryId: 4, updateFields: { name: 'Rename' } })),
-		/only supports/,
-	);
-	const api = fixture();
-	await run(
-		p('category', 'update', { categoryId: 4, updateFields: { includeInUpdate: 'EXCLUDE' } }),
-		api,
-	);
-	assert.deepEqual(writes(api, 'updateCategory')[0].body.variables.input.patch, {
-		includeInUpdate: 'EXCLUDE',
-	});
-});
 test('multi-input errors preserve pairing and successful later items', async () => {
-	const [items] = await run((i) => p('manga', 'get', { mangaId: i ? 7 : 0 }), fixture(), {
+	const [items] = await run((i) => p('manga', 'loadDetails', { mangaId: i ? 7 : 0 }), fixture(), {
 		count: 2,
 		continueOnFail: true,
 	});
@@ -937,7 +997,7 @@ test('GraphQL resolver failure after writing is unknown even with a null payload
 			},
 		},
 	});
-	const [items] = await run(p('chapter', 'update', { updateFields: { isRead: true } }), api, {
+	const [items] = await run(p('chapters', 'markRead'), api, {
 		continueOnFail: true,
 	});
 	assert.equal(items[0].json.details.writeOutcome.status, 'unknown');
@@ -950,7 +1010,7 @@ test('GraphQL validation errors are unprocessed, not reported as a completed wri
 		options.body.query.includes('updateChapters(input:')
 			? { errors: [{ message: 'Schema validation failed' }] }
 			: request(options);
-	const [items] = await run(p('chapter', 'update', { updateFields: { isRead: true } }), api, {
+	const [items] = await run(p('chapters', 'markRead'), api, {
 		continueOnFail: true,
 	});
 	assert.equal(items[0].json.details.writeOutcome.status, 'failed');
@@ -976,7 +1036,7 @@ test('malformed mutation payloads cannot be reported as known failures', async (
 		options.body.query.includes('updateChapters(input:')
 			? { data: { updateChapters: null } }
 			: request(options);
-	const [items] = await run(p('chapter', 'update', { updateFields: { isRead: true } }), api, {
+	const [items] = await run(p('chapters', 'markRead'), api, {
 		continueOnFail: true,
 	});
 	assert.equal(items[0].json.details.writeOutcome.status, 'unknown');
@@ -988,9 +1048,9 @@ test('excluded scanlators preserve unassigned chapters and ignore exact-case mis
 		{ ...chapter(13), scanlator: 'group a' },
 	];
 	const [items] = await run(
-		p('manga', 'getChapters', {
+		p('manga', 'loadChapters', {
 			filters: { excludedScanlators: { entries: [{ name: 'Group A' }] } },
-			sortDirection: 'ASC',
+			sort: { sortDirection: 'ASC' },
 		}),
 		fixture({ chapters }),
 	);
@@ -1017,7 +1077,7 @@ test('category option methods distinguish assignable and built-in categories', a
 test('removing the last optional scanlator filter row restores an unfiltered list', async () => {
 	for (const excludedScanlators of [{}, { entries: [] }]) {
 		const [items] = await run(
-			p('manga', 'getChapters', { filters: { excludedScanlators } }),
+			p('manga', 'loadChapters', { filters: { excludedScanlators } }),
 			fixture(),
 			{ normalizeForm: true },
 		);
@@ -1056,7 +1116,7 @@ test('manga locator loads actual IDs and rejects missing/zero IDs before calling
 	);
 	assert.deepEqual(choices.results, [{ name: 'Manga 7', value: 7 }]);
 	const [items] = await run(
-		p('manga', 'get', { mangaId: { mode: 'list', value: choices.results[0].value } }),
+		p('manga', 'loadDetails', { mangaId: { mode: 'list', value: choices.results[0].value } }),
 		api,
 		{ normalizeForm: true },
 	);
@@ -1064,7 +1124,7 @@ test('manga locator loads actual IDs and rejects missing/zero IDs before calling
 	for (const mangaId of [0, { mode: 'id', value: '0' }, { mode: 'list', value: '' }]) {
 		const failed = fixture();
 		await assert.rejects(
-			() => run(p('manga', 'get', { mangaId }), failed),
+			() => run(p('manga', 'loadDetails', { mangaId }), failed),
 			(e) => {
 				assert.equal(e.name, 'NodeOperationError');
 				assert.match(e.message, /Select a manga/);
@@ -1114,7 +1174,7 @@ test('dynamic source form exposes text, checkbox, select, tri-state and sort wit
 	values[fields.fields[2].id] = 0;
 	values[fields.fields[5].id] = false;
 	const [items] = await run(
-		p('browse', 'browseSource', {
+		p('browse', 'searchSource', {
 			browseType: 'search',
 			sourceFilters: { mappingMode: 'defineBelow', value: values, schema: fields.fields },
 		}),
@@ -1156,7 +1216,7 @@ test('changing source or changing filter definitions rejects stale form values b
 	await assert.rejects(
 		() =>
 			run(
-				p('browse', 'browseSource', {
+				p('browse', 'searchSource', {
 					browseType: 'search',
 					sourceFilters: { value: { stale: true } },
 				}),
@@ -1177,177 +1237,18 @@ test('form fields removed by the user are omitted and empty-filter sources still
 		}),
 		[],
 	);
-	const [items] = await run(p('browse', 'browseSource', { browseType: 'search' }), fixture(), {
+	const [items] = await run(p('browse', 'searchSource', { browseType: 'search' }), fixture(), {
 		normalizeForm: true,
 	});
 	assert.equal(items[0].json.id, 7);
 });
-test('advanced JSON filtering returns manga and is hidden on popular/latest operations', async () => {
-	const api = fixture({ overrides: { source: () => filterSource } });
-	const [items] = await run(
-		p('browse', 'browseSource', {
-			browseType: 'search',
-			filterMode: 'json',
-			filterChanges: [{ path: [1, 1], type: 'checkbox', value: false }],
-			sourceFilters: { value: { stale: true } },
-		}),
-		api,
-		{ normalizeForm: true },
-	);
-	assert.equal(items[0].json.id, 7);
-	assert.deepEqual(writes(api, 'fetchSourceManga')[0].body.variables.input.filters, [
-		{ position: 1, groupChange: { position: 1, checkBoxState: false } },
-	]);
-});
-test('custom GraphQL supports variables, named operations and direct mutation results', async () => {
-	const api = fixture();
-	const [items] = await run(
-		p('api', 'request', {
-			apiProtocol: 'graphql',
-			graphqlQuery:
-				'query First { categories { nodes { id } } } query Second($id: Int!) { manga(id: $id) { id title } }',
-			variables: { id: 7 },
-			options: { operationName: 'Second' },
-		}),
-		api,
-		{ normalizeForm: true },
-	);
-	assert.deepEqual({ ...items[0].json.data.manga }, { id: 7, title: 'Manga 7' });
-	const [mutated] = await run(
-		p('api', 'request', {
-			graphqlQuery:
-				'mutation Custom($input: UpdateChapterInput!) { updateChapter(input: $input) { chapter { id user { isRead } } } }',
-			variables: JSON.stringify({ input: { id: 11, patch: { isRead: true } } }),
-		}),
-		api,
-	);
-	assert.equal(mutated[0].json.data.updateChapter.chapter.user.isRead, true);
-	assert.deepEqual(mutated[0].pairedItem, { item: 0 });
-});
-test('custom REST reuses UI Login, preserves subpaths, query/body JSON and disables redirects', async () => {
-	const api = fixture();
-	const original = api.request;
-	const rest = [];
-	api.request = async (options) => {
-		if (options.url.endsWith('/api/graphql')) return original(options);
-		rest.push(options);
-		return { result: true };
-	};
-	const [items] = await run(
-		p('api', 'request', {
-			apiProtocol: 'rest',
-			httpMethod: 'PATCH',
-			path: '/api/v1/example',
-			queryParameters: { flag: 'yes' },
-			requestBody: { enabled: false, count: 0 },
-		}),
-		api,
-		{
-			credentials: {
-				...cred,
-				baseUrl: 'https://example.test/suwayomi',
-				authentication: 'uiLogin',
-				username: 'alice',
-				password: 'secret',
-			},
-			normalizeForm: true,
-		},
-	);
-	assert.equal(writes(api, 'login').length, 1);
-	assert.equal(rest[0].url, 'https://example.test/suwayomi/api/v1/example');
-	assert.match(rest[0].headers.Authorization, /^Bearer /);
-	assert.equal(rest[0].disableFollowRedirect, true);
-	assert.deepEqual(rest[0].qs, { flag: 'yes' });
-	assert.deepEqual(rest[0].body, { enabled: false, count: 0 });
-	assert.equal(items[0].json.data.result, true);
-});
-test('custom API rejects external paths and bad JSON before using credentials and never retries', async () => {
-	for (const path of ['https://evil.test', '//evil.test', '/../outside', '/api/v1/x?token=value']) {
-		const api = fixture();
-		await assert.rejects(() =>
-			run(p('api', 'request', { apiProtocol: 'rest', path }), api, {
-				credentials: { ...cred, baseUrl: 'https://example.test/suwayomi' },
-			}),
-		);
-		assert.equal(api.calls.length, 0);
-	}
-	const api = fixture();
-	await assert.rejects(
-		() =>
-			run(
-				p('api', 'request', {
-					graphqlQuery: 'query { categories { nodes { id } } }',
-					variables: 'bad json',
-				}),
-				api,
-			),
-		/Variables must contain valid JSON/,
-	);
-	assert.equal(api.calls.length, 0);
-	let calls = 0;
-	await assert.rejects(
-		() =>
-			run(
-				p('api', 'request', { apiProtocol: 'rest', httpMethod: 'POST', path: '/api/v1/example' }),
-				{
-					request: async () => {
-						calls++;
-						throw Error('timeout secret');
-					},
-				},
-			),
-		/API call failed/,
-	);
-	assert.equal(calls, 1);
-});
-test('changing filter input mode removes hidden form or JSON values and default booleans remain correct', () => {
-	const form = normalize(
-		p('browse', 'browseSource', {
-			browseType: 'search',
-			filterMode: 'form',
-			filterChanges: 'invalid',
-		}),
-	);
-	assert.equal(form.filterChanges, undefined);
-	assert.equal(form.sourceFilters.mappingMode, 'defineBelow');
-	const raw = normalize(
-		p('browse', 'browseSource', {
-			browseType: 'search',
-			filterMode: 'json',
-			sourceFilters: { value: { stale: true } },
-		}),
-	);
-	assert.equal(raw.sourceFilters, undefined);
-});
-
-test('custom REST bodies support arrays and preserve explicit false and zero', async () => {
-	for (const body of [[11, 12], false, 0]) {
-		let seen;
-		await run(
-			p('api', 'request', {
-				apiProtocol: 'rest',
-				httpMethod: 'POST',
-				path: '/api/v1/example',
-				requestBody: JSON.stringify(body),
-			}),
-			{
-				request: async (options) => {
-					seen = options.body;
-					return { ok: true };
-				},
-			},
-		);
-		assert.deepEqual(seen, body);
-	}
-});
-
 test('Export CBZ uses authenticated streaming, custom binary fields and preserves exact archive bytes', async () => {
 	const { spawnSync } = require('node:child_process');
 	for (const authentication of ['none', 'basicAuth', 'uiLogin']) {
 		const c = chapter();
 		c.user.isDownloaded = true;
 		const api = fixture({ chapters: [c] });
-		const [items] = await run(p('chapter', 'exportCbz', { binaryProperty: 'comic' }), api, {
+		const [items] = await run(p('chapters', 'exportCbz', { binaryProperty: 'comic' }), api, {
 			credentials: {
 				baseUrl: 'https://suwayomi.example/sub',
 				authentication,
@@ -1383,7 +1284,7 @@ test('Export CBZ uses authenticated streaming, custom binary fields and preserve
 });
 test('Export CBZ rejects unavailable downloads and invalid fields before starting a file transfer', async () => {
 	const api = fixture();
-	await assert.rejects(() => run(p('chapter', 'exportCbz'), api), /not downloaded.*Download/);
+	await assert.rejects(() => run(p('chapters', 'exportCbz'), api), /not downloaded.*Download/);
 	assert.equal(
 		api.calls.some((call) => call.method === 'GET'),
 		false,
@@ -1391,7 +1292,7 @@ test('Export CBZ rejects unavailable downloads and invalid fields before startin
 	for (const field of ['', '__proto__', 'constructor', 'nested.file']) {
 		const api = fixture();
 		await assert.rejects(
-			() => run(p('chapter', 'exportCbz', { binaryProperty: field }), api),
+			() => run(p('chapters', 'exportCbz', { binaryProperty: field }), api),
 			/binary field name/,
 		);
 		assert.equal(api.calls.length, 0);
@@ -1415,7 +1316,7 @@ test('Export CBZ sanitizes filenames, supports split ZIP signatures and verifies
 		},
 		body: Readable.from([archive.subarray(0, 1), archive.subarray(1, 3), archive.subarray(3)]),
 	}));
-	const [items] = await run(p('chapter', 'exportCbz'), api);
+	const [items] = await run(p('chapters', 'exportCbz'), api);
 	assert.equal(items[0].binary.data.fileName, '_章节.cbz');
 	assert.deepEqual(Buffer.from(items[0].binary.data.data, 'base64'), archive);
 });
@@ -1459,7 +1360,7 @@ test('Export CBZ aborts oversized, truncated, non-ZIP, redirected and failed str
 		],
 	]) {
 		const api = archiveFixture(async () => response);
-		const [items] = await run(p('chapter', 'exportCbz', { options: { maxFileSize: 1 } }), api, {
+		const [items] = await run(p('chapters', 'exportCbz', { options: { maxFileSize: 1 } }), api, {
 			continueOnFail: true,
 		});
 		assert.match(items[0].json.error, pattern);
@@ -1475,7 +1376,7 @@ test('archive files retain the correct input association for two different chapt
 	});
 	for (const operation of ['exportCbz']) {
 		const api = fixture({ chapters });
-		const [items] = await run((index) => p('chapter', operation, { chapterId: index + 11 }), api, {
+		const [items] = await run((index) => p('chapters', operation, { chapterId: index + 11 }), api, {
 			count: 2,
 		});
 		for (const item of items) assert.equal(item.json.chapterId, item.pairedItem.item + 11);
@@ -1497,7 +1398,7 @@ test('Export CBZ enforces transfer timeout and redacts initial HTTP failures', a
 		error.statusCode = 401;
 		throw error;
 	});
-	const [items] = await run(p('chapter', 'exportCbz'), api, { continueOnFail: true });
+	const [items] = await run(p('chapters', 'exportCbz'), api, { continueOnFail: true });
 	assert.match(items[0].json.error, /HTTP 401/);
 	assert.equal(JSON.stringify(items).includes('secret-token'), false);
 	assert.equal(items[0].binary, undefined);
@@ -1505,13 +1406,13 @@ test('Export CBZ enforces transfer timeout and redacts initial HTTP failures', a
 
 test('manga chapter browsing is reachable from Manga, ordered like WebUI, and rejects missing parents', async () => {
 	assert.equal(
-		operations.chapter.some(([, op]) => op === 'getMany'),
+		operations.chapters.some(([, op]) => op === 'getMany'),
 		false,
 	);
 	const api = fixture();
-	const params = normalize(p('manga', 'getChapters'));
-	assert.equal(params.sortDirection, 'DESC');
-	assert.equal(params.limit, 50);
+	const params = normalize(p('manga', 'loadChapters'));
+	assert.deepEqual(params.sort, {});
+	assert.deepEqual(params.pagination, {});
 	assert.equal(params.mangaId.value, '7');
 	const [items] = await run(params, api);
 	assert.deepEqual(
@@ -1520,13 +1421,13 @@ test('manga chapter browsing is reachable from Manga, ordered like WebUI, and re
 	);
 	assert.ok(items.every((item) => item.json.mangaId === 7));
 	await assert.rejects(
-		() => run(p('manga', 'getChapters', { mangaId: { mode: 'id', value: '999' } })),
+		() => run(p('manga', 'loadChapters', { mangaId: { mode: 'id', value: '999' } })),
 		/does not exist/,
 	);
-	await assert.rejects(() => run(p('chapter', 'getMany')), /Unsupported resource or operation/);
+	await assert.rejects(() => run(p('chapters', 'getMany')), /Unsupported resource or operation/);
 });
 test('chapter selection displays the parent only in list mode and rejects stale manga/chapter pairs', async () => {
-	const listMode = p('chapter', 'get', { chapterId: { mode: 'list', value: 11 } });
+	const listMode = p('chapters', 'download', { chapterId: { mode: 'list', value: 11 } });
 	const normalized = normalize(listMode);
 	assert.equal(normalized.mangaId.value, '7');
 	assert.equal(normalized.chapterId.value, 11);
@@ -1538,7 +1439,7 @@ test('chapter selection displays the parent only in list mode and rejects stale 
 		),
 		null,
 	);
-	const byId = normalize(p('chapter', 'get'));
+	const byId = normalize(p('chapters', 'download'));
 	assert.equal(byId.mangaId, undefined);
 	assert.equal(byId.chapterId.mode, 'id');
 	const [items] = await run(listMode, fixture(), { normalizeForm: true });
@@ -1547,7 +1448,7 @@ test('chapter selection displays the parent only in list mode and rejects stale 
 	await assert.rejects(
 		() =>
 			run(
-				p('chapter', 'download', {
+				p('chapters', 'download', {
 					mangaId: { mode: 'id', value: 8 },
 					chapterId: { mode: 'list', value: 11 },
 				}),
@@ -1558,7 +1459,7 @@ test('chapter selection displays the parent only in list mode and rejects stale 
 	);
 	assert.equal(writes(api, 'enqueueChapterDownloads').length, 0);
 	await assert.rejects(
-		() => run(p('chapter', 'get', { chapterId: { mode: 'id', value: '' } })),
+		() => run(p('chapters', 'download', { chapterId: { mode: 'id', value: '' } })),
 		/Choose a chapter/,
 	);
 });
@@ -1608,26 +1509,26 @@ test('chapter options search and pagination stay within the selected manga and s
 test('explicit IDs survive browsing, refresh and writes so downstream chapter operations share one mapping', async () => {
 	const api = fixture();
 	for (const parameters of [
-		p('manga', 'get'),
+		p('manga', 'loadDetails'),
 		p('manga', 'refresh'),
-		p('library', 'getManga'),
+		p('library', 'loadCategory'),
 		p('manga', 'addToLibrary'),
-		p('manga', 'changeCategories', { categoryIds: [2] }),
+		p('manga', 'setCategories', { categoryIds: [2] }),
 	]) {
 		const [[item]] = await run(parameters, api);
 		assert.equal(item.json.mangaId, 7);
 	}
-	const [[written]] = await run(p('chapter', 'update', { updateFields: { isRead: true } }), api);
+	const [[written]] = await run(p('chapters', 'markRead'), api);
 	assert.equal(written.json.chapterId, 11);
 	assert.equal(written.json.mangaId, 7);
-	const [[sourceItem]] = await run(p('browse', 'getSources'), api);
+	const [[sourceItem]] = await run(p('browse', 'loadSources'), api);
 	assert.equal(sourceItem.json.sourceId, source.id);
-	const [[categoryItem]] = await run(p('category', 'getMany'), api);
+	const [[categoryItem]] = await run(p('categories', 'loadCategories'), api);
 	assert.equal(categoryItem.json.categoryId, categoryItem.json.id);
 	const results = [];
 	for (const parameters of [
-		p('library', 'getManga'),
-		p('library', 'getManga', { filters: { hasUnread: 'yes' } }),
+		p('library', 'loadCategory'),
+		p('library', 'loadCategory', { filters: { hasUnread: 'yes' } }),
 	]) {
 		const [[item]] = await run(parameters, api);
 		results.push(Object.keys(item.json).sort());
@@ -1637,31 +1538,17 @@ test('explicit IDs survive browsing, refresh and writes so downstream chapter op
 	}
 	assert.deepEqual(results[0], results[1]);
 });
-test('chapter download snapshots distinguish account files from shared queue progress', async () => {
-	const api = fixture({ downloads: [download(11, 0, 'DOWNLOADING')] });
-	const [[plain]] = await run(p('chapter', 'get'), api);
-	assert.equal(plain.json.downloadStatus, undefined);
-	const [[item]] = await run(p('chapter', 'get', { includeDownloadStatus: true }), api, {
-		normalizeForm: true,
-	});
-	assert.equal(item.json.downloadStatus.isDownloaded, false);
-	assert.equal(item.json.downloadStatus.sharedQueue.state, 'DOWNLOADING');
-	assert.equal(item.json.downloadStatus.sharedQueue.progress, 0);
-	const [[absent]] = await run(
-		p('chapter', 'get', { chapterId: 12, includeDownloadStatus: true }),
-		api,
-	);
-	assert.equal(absent.json.downloadStatus.sharedQueue, null);
-	assert.equal(absent.json.downloadStatus.isDownloaded, false);
-});
 test('browse-to-chapter-to-download-to-archive uses IDs from each actual upstream result', async () => {
 	const c = chapter(11);
 	c.user.isDownloaded = true;
 	const api = fixture({ chapters: [c] });
-	const [[categoryItem]] = await run(p('category', 'getMany', { limit: 1, filters: {} }), api);
+	const [[categoryItem]] = await run(
+		p('categories', 'loadCategories', { pagination: { limit: 1 }, filters: {} }),
+		api,
+	);
 	const chosenCategoryId = categoryItem.json.categoryId === 4 ? 2 : categoryItem.json.categoryId;
 	const [[mangaItem]] = await run(
-		p('library', 'getManga', { filters: { categoryId: chosenCategoryId } }),
+		p('library', 'loadCategory', { categoryId: chosenCategoryId }),
 		api,
 	);
 	const [[refreshed]] = await run(
@@ -1669,16 +1556,117 @@ test('browse-to-chapter-to-download-to-archive uses IDs from each actual upstrea
 		api,
 	);
 	const [[chapterItem]] = await run(
-		p('manga', 'getChapters', {
+		p('manga', 'loadChapters', {
 			mangaId: { mode: 'id', value: refreshed.json.mangaId },
 			filters: { isDownloaded: 'yes' },
 		}),
 		api,
 	);
 	const [[file]] = await run(
-		p('chapter', 'exportCbz', { chapterId: chapterItem.json.chapterId }),
+		p('chapters', 'exportCbz', { chapterId: chapterItem.json.chapterId }),
 		api,
 	);
 	assert.deepEqual(Buffer.from(file.binary.data.data, 'base64'), archive);
 	assert.equal(file.json.chapterId, chapterItem.json.chapterId);
+});
+
+test('mark read submits only unread chapters in a mixed selection', async () => {
+	const read = chapter(11);
+	Object.assign(read.user, { isRead: true, lastPageRead: 5, lastReadAt: '123' });
+	const api = fixture({ chapters: [read, chapter(12)] });
+	await run(p('chapters', 'markRead', { chapterSelection: 'multiple', chapterIds: '11,12' }), api, {
+		normalizeForm: true,
+	});
+	assert.deepEqual(writes(api, 'updateChapters')[0].body.variables.input.ids, [12]);
+	assert.deepEqual(api.storedChapters.get(11).user, read.user);
+});
+
+test('editing a category preserves its default flag unless explicitly changed', async () => {
+	const api = fixture();
+	await run(p('categories', 'editCategory', { name: 'Renamed' }), api, { normalizeForm: true });
+	assert.deepEqual(writes(api, 'updateCategory')[0].body.variables.input.patch, {
+		name: 'Renamed',
+	});
+	await run(
+		p('categories', 'editCategory', { name: 'Renamed', editDefaultCategory: 'disable' }),
+		api,
+		{ normalizeForm: true },
+	);
+	assert.deepEqual(writes(api, 'updateCategory')[1].body.variables.input.patch, {
+		name: 'Renamed',
+		default: false,
+	});
+});
+
+test('export restores its chapter selectors when switching from batch download', () => {
+	const batch = normalize(
+		p('chapters', 'download', { chapterSelection: 'multiple', chapterIds: '11,12' }),
+	);
+	const exported = normalize({ ...batch, action: 'exportCbz' });
+	assert.equal(exported.chapterId.mode, 'list');
+	assert.ok(exported.mangaId);
+	assert.equal(exported.chapterIds, undefined);
+});
+
+test('reorder options identify chapters by title and ID', async () => {
+	const api = fixture({ downloads: [download(11), download(12, 1)] });
+	const choices = await node.methods.loadOptions.getQueuedChapters.call({
+		getCredentials: async () => cred,
+		helpers: { httpRequest: api.request },
+	});
+	assert.deepEqual(
+		choices.map(({ value }) => value),
+		[11, 12],
+	);
+	assert.equal(choices[0].name, `${manga().title} — ${chapter(11).name}`);
+});
+
+test('pagination is optional and fetches across API pages with or without a limit', async () => {
+	const chapters = Array.from({ length: 125 }, (_, index) => chapter(index + 1));
+	for (const limit of [undefined, 101]) {
+		const params = p('manga', 'loadChapters', { pagination: limit === undefined ? {} : { limit } });
+		const api = fixture({ chapters });
+		const [items] = await run(params, api, { normalizeForm: true });
+		assert.equal(items.length, limit ?? chapters.length);
+		assert.equal(new Set(items.map((item) => item.json.chapterId)).size, items.length);
+	}
+});
+
+test('numbered lists jump to the requested page and return no records beyond the end', async () => {
+	const chapters = Array.from({ length: 205 }, (_, index) => chapter(index + 1));
+	const api = fixture({ chapters });
+	const [items] = await run(
+		p('manga', 'loadChapters', {
+			pagination: { page: 10, limit: 20 },
+		}),
+		api,
+		{ normalizeForm: true },
+	);
+	assert.deepEqual(
+		items.map((item) => item.json.chapterId),
+		Array.from({ length: 20 }, (_, index) => 25 - index),
+	);
+	const request = api.calls.find((call) => call.body.query.includes('query SuwayomiList'));
+	assert.equal(request.body.variables.offset, 180);
+	const [empty] = await run(
+		p('manga', 'loadChapters', { pagination: { page: 20, limit: 20 } }),
+		api,
+	);
+	assert.deepEqual(empty, []);
+});
+
+test('source page requests only the requested extension page', async () => {
+	const api = fixture({
+		overrides: {
+			fetchSourceManga: () => ({ mangas: [manga()], hasNextPage: true }),
+		},
+	});
+	const [items] = await run(p('browse', 'loadPopular', { pagination: { sourcePage: 10 } }), api, {
+		normalizeForm: true,
+	});
+	assert.equal(items.length, 1);
+	assert.deepEqual(
+		writes(api, 'fetchSourceManga').map((call) => call.body.variables.input.page),
+		[10],
+	);
 });
