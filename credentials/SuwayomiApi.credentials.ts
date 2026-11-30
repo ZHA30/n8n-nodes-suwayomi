@@ -5,7 +5,16 @@ import type {
 	INodeProperties,
 	Icon,
 } from 'n8n-workflow';
-import { Client, SuwayomiError } from '../nodes/Suwayomi/transport';
+import { accessTokenExpiresAt, Client, SuwayomiError } from '../nodes/Suwayomi/transport';
+
+// n8n refreshes cached preAuthentication credentials on this status. Suwayomi's
+// GraphQL endpoint reports an expired token inside HTTP 200, so check before sending.
+class ExpiredAccessTokenError extends SuwayomiError {
+	readonly response = { status: 401 };
+	constructor() {
+		super('Suwayomi access token expired; authentication must be renewed');
+	}
+}
 
 export class SuwayomiApi implements ICredentialType {
 	name = 'suwayomiApi';
@@ -54,6 +63,15 @@ export class SuwayomiApi implements ICredentialType {
 
 		const mode = credentials.authentication;
 		if (mode === 'none') return request;
+		if (mode === 'uiLogin') {
+			let expiresAt = 0;
+			try {
+				expiresAt = accessTokenExpiresAt(credentials.accessToken);
+			} catch {
+				// Missing or malformed cached tokens must also go through preAuthentication.
+			}
+			if (Date.now() >= expiresAt) throw new ExpiredAccessTokenError();
+		}
 		const authorization =
 			mode === 'basicAuth'
 				? `Basic ${Buffer.from(`${credentials.username ?? ''}:${credentials.password ?? ''}`).toString('base64')}`

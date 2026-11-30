@@ -20,6 +20,20 @@ export class SuwayomiError extends Error {
 		super(message);
 	}
 }
+export function accessTokenExpiresAt(token: unknown): number {
+	if (typeof token !== 'string' || !token)
+		throw new SuwayomiError('Suwayomi did not return an access token');
+	let expiry: unknown;
+	try {
+		expiry = object(JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString())).exp;
+	} catch {
+		// eslint-disable-next-line @n8n/community-nodes/require-node-api-error
+		throw new SuwayomiError('Suwayomi returned an invalid access token');
+	}
+	if (typeof expiry !== 'number' || !Number.isFinite(expiry * 1000))
+		throw new SuwayomiError('Suwayomi returned an access token without an expiry');
+	return expiry * 1000;
+}
 export function object(value: unknown): RecordData {
 	if (!value || typeof value !== 'object' || Array.isArray(value))
 		throw new SuwayomiError('Suwayomi returned an invalid response');
@@ -159,18 +173,8 @@ export class Client {
 		if (errors.length) throw new SuwayomiError(String(errors[0].message), { errors });
 	}
 	private setToken(token: unknown): void {
-		if (typeof token !== 'string' || !token)
-			throw new SuwayomiError('Suwayomi did not return an access token');
-		this.accessToken = token;
-		try {
-			const decoded = object(JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString()));
-			this.expiresAt = Number(decoded.exp) * 1000;
-		} catch {
-			// eslint-disable-next-line @n8n/community-nodes/require-node-api-error
-			throw new SuwayomiError('Suwayomi returned an invalid access token');
-		}
-		if (!Number.isFinite(this.expiresAt))
-			throw new SuwayomiError('Suwayomi returned an access token without an expiry');
+		this.expiresAt = accessTokenExpiresAt(token);
+		this.accessToken = token as string;
 	}
 	private async authenticate(): Promise<void> {
 		if (this.credentials.authentication !== 'uiLogin') return;

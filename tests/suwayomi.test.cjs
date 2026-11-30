@@ -382,6 +382,75 @@ test('native HTTP Request credentials authenticate Suwayomi URLs and block redir
 	}
 });
 
+test('HTTP Request renews expired or unusable cached JWTs before sending a business request', async () => {
+	const credential = new SuwayomiApi();
+	const data = { ...cred, authentication: 'uiLogin', username: 'alice', password: 'secret' };
+	const jwt = (payload) => `e30.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.test`;
+	for (const accessToken of [
+		token(-60),
+		'',
+		undefined,
+		'not-a-jwt',
+		jwt({}),
+		jwt({ exp: null }),
+		jwt({ exp: '9999999999' }),
+	]) {
+		const cached = { ...data, accessToken };
+		for (const request of [
+			{ url: cred.baseUrl + '/api/graphql' },
+			{ uri: cred.baseUrl + '/api/graphql' },
+		]) {
+			await assert.rejects(credential.authenticate(cached, request), (error) => {
+				// The modern n8n helper requires this status to trigger preAuthentication.
+				assert.equal(error.response.status, 401);
+				assert.match(error.message, /authentication must be renewed/);
+				return true;
+			});
+			const api = fixture();
+			const renewed = await credential.preAuthentication.call(
+				{ helpers: { httpRequest: api.request } },
+				cached,
+			);
+			const authenticated = await credential.authenticate({ ...cached, ...renewed }, request);
+			assert.equal(authenticated.headers.Authorization, 'Bearer ' + renewed.accessToken);
+			assert.equal(api.calls.length, 1);
+			assert.equal(api.calls[0].headers.Authorization, undefined);
+		}
+	}
+});
+
+test('HTTP Request accepts a newly issued short-lived token', async () => {
+	const credential = new SuwayomiApi();
+	const api = fixture({
+		overrides: { login: () => ({ accessToken: token(10), refreshToken: 'refresh' }) },
+	});
+	const data = { ...cred, authentication: 'uiLogin', username: 'alice', password: 'secret' };
+	const renewed = await credential.preAuthentication.call(
+		{ helpers: { httpRequest: api.request } },
+		data,
+	);
+	const result = await credential.authenticate(
+		{ ...data, ...renewed },
+		{ url: cred.baseUrl + '/api/graphql' },
+	);
+	assert.equal(result.headers.Authorization, 'Bearer ' + renewed.accessToken);
+});
+
+test('credential URL validation runs before the JWT expiry check', async () => {
+	const credential = new SuwayomiApi();
+	await assert.rejects(
+		credential.authenticate(
+			{ ...cred, authentication: 'uiLogin', accessToken: token(-60) },
+			{ url: 'https://other.example/api/graphql' },
+		),
+		(error) => {
+			assert.match(error.message, /configured Suwayomi instance/);
+			assert.equal(error.response, undefined);
+			return true;
+		},
+	);
+});
+
 test('exact source IDs accept local and negative values and reject unsafe JS numbers', () => {
 	for (const id of [source.id, '0', '-1']) assert.equal(sourceId(id), id);
 	for (const id of [Number(source.id), '9223372036854775808', '1.2', ''])
